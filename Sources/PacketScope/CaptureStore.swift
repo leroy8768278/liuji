@@ -83,6 +83,9 @@ final class CaptureStore: ObservableObject {
     @Published private(set) var pendingBreakpoints: [UUID: CaptureSession] = [:]
     @Published private(set) var mobileState: ProxyState = .stopped
     @Published private(set) var mobileConfiguration: MobileProxyConfiguration?
+    @Published private(set) var mobileCertificateDownload: MobileCertificateDownload?
+    @Published private(set) var usesMobileCertificate = false
+    private(set) var mobileAuthority: MobileCertificateAuthority?
     @Published private(set) var macRoute = MacProxyRoute.current()
     @Published private(set) var macServiceName: String?
     @Published private(set) var hasMacProxyBackup: Bool
@@ -332,7 +335,10 @@ final class CaptureStore: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.mobileGeneration == generation else { return }
                 self.mobileState = state
-                if case .failed = state { self.mobileConfiguration = nil }
+                switch state {
+                case .failed, .stopped: self.clearMobilePairing()
+                default: break
+                }
             }
         }
     }
@@ -341,7 +347,45 @@ final class CaptureStore: ObservableObject {
         mobileGeneration = UUID()
         engine.stopMobile()
         mobileState = .stopped
+        clearMobilePairing()
+    }
+
+    private func clearMobilePairing() {
         mobileConfiguration = nil
+        mobileCertificateDownload = nil
+        mobileAuthority = nil
+        usesMobileCertificate = false
+    }
+
+    func prepareMobileCertificate(refresh: Bool = false) async throws {
+        guard case let .running(port) = mobileState, let configuration = mobileConfiguration else {
+            throw OwnedHTTPSError("请先开启手机代理。")
+        }
+        if !refresh, let download = mobileCertificateDownload, download.expiresAt > Date() { return }
+        let authority: MobileCertificateAuthority
+        if let mobileAuthority {
+            authority = mobileAuthority
+        } else {
+            authority = try await Task.detached(priority: .userInitiated) {
+                try MobileCertificateAuthority.loadOrCreate()
+            }.value
+        }
+        // A Keychain prompt can outlive the sheet or the paired phone.
+        try Task.checkCancellation()
+        guard mobileConfiguration?.id == configuration.id, mobileState == .running(port) else {
+            throw CancellationError()
+        }
+        let download = try MobileCertificateDownload(configuration: configuration, port: port,
+                                                      certificateDER: authority.certificateDER)
+        mobileAuthority = authority
+        mobileCertificateDownload = download
+        engine.updateMobileCertificate(download)
+    }
+
+    func setMobileCertificateEnabled(_ enabled: Bool) {
+        guard case .running = mobileState, let mobileAuthority else { return }
+        usesMobileCertificate = enabled
+        engine.useMobileAuthority(enabled ? mobileAuthority : nil)
     }
 
     func saveRules(_ rules: ProxyRuleSet) {

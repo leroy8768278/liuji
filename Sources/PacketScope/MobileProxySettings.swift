@@ -5,6 +5,7 @@ import Security
 import SwiftUI
 
 struct MobileProxyConfiguration: Sendable {
+    let id = UUID()
     let listenAddress: String
     let clientAddress: String
     let username: String
@@ -174,6 +175,7 @@ struct MobileProxySheet: View {
     @State private var clientAddress = ""
     @State private var startError: String?
     @State private var lastCopied: String?
+    @State private var showingCertificate = false
 
     private var selectedInterface: MobileProxyInterface? {
         interfaces.first { $0.id == selectedInterfaceID }
@@ -198,11 +200,23 @@ struct MobileProxySheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             header
-            interfaceSection
-            if case let .running(port) = store.mobileState, let configuration = store.mobileConfiguration {
-                credentials(configuration, port: port)
+            if mobileRunning {
+                Picker("手机接入步骤", selection: $showingCertificate) {
+                    Text("代理配置").tag(false)
+                    Label("扫码安装证书", systemImage: "qrcode").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
             }
-            instructions
+            if mobileRunning && showingCertificate {
+                MobileCertificatePane(store: store)
+            } else {
+                interfaceSection
+                if case let .running(port) = store.mobileState, let configuration = store.mobileConfiguration {
+                    credentials(configuration, port: port)
+                }
+                instructions
+            }
             footer
         }
         .padding(22)
@@ -214,7 +228,10 @@ struct MobileProxySheet: View {
             if let configuration = store.mobileConfiguration { clientAddress = configuration.clientAddress }
             refreshInterfaces()
         }
-        .onChange(of: store.mobileState) { _, _ in lastCopied = nil }
+        .onChange(of: store.mobileState) { _, _ in
+            lastCopied = nil
+            if !mobileRunning { showingCertificate = false }
+        }
     }
 
     private var header: some View {
@@ -227,7 +244,8 @@ struct MobileProxySheet: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text("手机接入").font(.system(size: 20, weight: .semibold)).accessibilityAddTraits(.isHeader)
-                Text("让手机和 Mac 连接同一个 Wi-Fi，并填写手机的 IPv4 地址。")
+                Text(mobileRunning ? "已为 \(clientAddress) 开启代理，请保持手机和 Mac 连接同一 Wi-Fi。" :
+                     "让手机和 Mac 连接同一个 Wi-Fi，并填写手机的 IPv4 地址。")
                     .font(.system(size: 12))
                     .foregroundStyle(WorkspaceTheme.muted)
             }
@@ -312,7 +330,8 @@ struct MobileProxySheet: View {
             Text("在手机上配置手动 HTTP 代理").font(.system(size: 13, weight: .semibold))
             Text("iPhone 上打开设置 → Wi-Fi → 当前网络详情 → 配置代理 → 手动。填写 Mac 地址和端口，再启用认证并输入本次用户名和密码。")
             Text("Android 上编辑当前 Wi-Fi → 高级选项 → 代理 → 手动。填写地址和端口，并在支持代理认证的客户端中输入用户名和密码。")
-            Text("HTTPS 以加密隧道转发。结束后在手机的 Wi-Fi 设置中关闭代理。")
+            Text(mobileRunning ? "调试自有 HTTPS 服务时，可切换到「扫码安装证书」。结束后请在手机上关闭代理。" :
+                 "开启手机代理后，可扫码安装用于自有 HTTPS 服务的流迹证书。")
         }
         .font(.system(size: 12))
         .foregroundStyle(WorkspaceTheme.muted)

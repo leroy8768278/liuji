@@ -75,9 +75,9 @@ struct OwnedHTTPSRoute: Identifiable, @unchecked Sendable {
         certificate = SecCertificateCopyData(leaf) as Data
     }
 
-    func serverParameters() -> NWParameters {
+    func serverParameters(mobileIdentity: sec_identity_t? = nil) -> NWParameters {
         let tls = NWProtocolTLS.Options()
-        sec_protocol_options_set_local_identity(tls.securityProtocolOptions, identity)
+        sec_protocol_options_set_local_identity(tls.securityProtocolOptions, mobileIdentity ?? identity)
         sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
         return NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
     }

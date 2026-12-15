@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Loopback TLS integration test for macOS 15+. Uses a temporary CA scoped to the test process."""
+"""Mac and paired-phone TLS on loopback. All signing and trust are confined to the fixture."""
+import hashlib
+import http.client
 import http.server
 import os
 from pathlib import Path
+import plistlib
 import select
 import socket
 import ssl
@@ -10,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from urllib.parse import urlsplit
 
 PROJECT = Path(__file__).resolve().parents[1]
 
@@ -37,6 +41,18 @@ def build_probe():
     for source in sorted((PROJECT / "Sources/PacketScope").glob("*.swift")):
         if source.name == "PacketScopeApp.swift":
             text = source.read_text().replace("@main\n", "", 1)
+        elif source.name == "MobileProxySettings.swift":
+            # Validate a synthetic private subnet normally, then bind the test
+            # listener and its single permitted peer to loopback on this Mac.
+            text = source.read_text()
+            for old, new in [
+                ("listenAddress = interface.address", 'listenAddress = "127.0.0.1"'),
+                ("self.clientAddress = client.description", 'self.clientAddress = "127.0.0.1"'),
+                ("let client = try interface.validatedClient(clientAddress)", "_ = try interface.validatedClient(clientAddress)"),
+                ("Self.availableInterfaces().contains(interface)", 'interface.name == "fixture"'),
+            ]:
+                assert text.count(old) == 1, old
+                text = text.replace(old, new)
         elif source.name == "OwnedHTTPSSettings.swift":
             # Avoid editing the Mac trust store. Only this one invocation of SecTrust
             # receives the throw-away CA; the original hostname and leaf checks still run.
@@ -56,8 +72,15 @@ def build_probe():
             continue
         Path(source.name).write_text(text)
         files.append(source.name)
-    subprocess.run(["swiftc", "-parse-as-library", *files, str(PROJECT / "Tests/Fixtures/OwnedHTTPSProbe.swift"),
-                    "-o", "fixture"], check=True)
+    env = os.environ.copy()
+    xcode = Path("/Applications/Xcode.app/Contents/Developer")
+    if xcode.is_dir():
+        env.setdefault("DEVELOPER_DIR", str(xcode))
+    # Apple's python3 launcher can inject a Command Line Tools SDKROOT.
+    # Select the matching macOS SDK and SwiftUI plugins from the same toolchain.
+    subprocess.run(["xcrun", "--sdk", "macosx", "swiftc", "-parse-as-library", *files,
+                    str(PROJECT / "Tests/Fixtures/OwnedHTTPSProbe.swift"),
+                    "-o", "fixture"], check=True, env=env)
 
 
 class Origin(http.server.BaseHTTPRequestHandler):
@@ -132,6 +155,101 @@ def check(origin, case):
                 app.terminate()
 
 
+def fixture_reply(app, expected, command=None):
+    if command:
+        app.stdin.write(command + "\n")
+        app.stdin.flush()
+    assert select.select([app.stdout], [], [], 10)[0], "No reply from mobile fixture"
+    parts = app.stdout.readline().split()
+    assert parts and parts[0] == expected, "Unexpected fixture response"
+    return parts[1:]
+
+
+def download(url, *, proxied=False, expected=200):
+    parts = urlsplit(url)
+    assert parts.hostname == "127.0.0.1" and parts.scheme == "http"
+    connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=6)
+    try:
+        connection.request("GET", url if proxied else parts.path)
+        response = connection.getresponse()
+        assert response.status == expected, response.status
+        assert response.getheader("Cache-Control") == "no-store"
+        return response.read()
+    finally:
+        connection.close()
+
+
+def read_service_certificate(port, origin, trusted_root, authorization=None):
+    authority = f"localhost:{origin.server_port}"
+    headers = f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n"
+    if authorization:
+        headers += f"Proxy-Authorization: Basic {authorization}\r\n"
+    with socket.create_connection(("127.0.0.1", int(port)), timeout=6) as plain:
+        plain.sendall((headers + "\r\n").encode())
+        status = read_headers(plain).splitlines()[0]
+        if trusted_root is None:
+            assert b" 407 " in status, status
+            return
+        assert b" 200 " in status, status
+        client = ssl.create_default_context(cadata=trusted_root)
+        client.set_alpn_protocols(["http/1.1"])
+        with client.wrap_socket(plain, server_hostname="localhost") as tls:
+            certificate = tls.getpeercert(binary_form=True)
+            tls.sendall(f"GET /paired HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n".encode())
+            response = tls.makefile("rb").read()
+            assert b" 200 " in response.splitlines()[0] and response.endswith(b"owned-origin")
+            return certificate
+
+
+def public_key(der):
+    return subprocess.check_output(["/usr/bin/openssl", "x509", "-inform", "DER", "-pubkey", "-noout"], input=der)
+
+
+def check_mobile(origin):
+    args = ["./fixture", str(origin.server_port), "localhost", "leaf.p12", "--test-anchor", "--test-mobile"]
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as app:
+        try:
+            mac, phone, authorization, fingerprint = fixture_reply(app, "MOBILE")
+            ios, android = fixture_reply(app, "LINKS", "download")
+            root = download(android, proxied=True)
+            assert hashlib.sha256(root).hexdigest() == fingerprint.replace(":", "").lower()
+            profile = plistlib.loads(download(ios))
+            payload, = profile["PayloadContent"]
+            assert payload["PayloadType"] == "com.apple.security.root" and payload["PayloadContent"] == root
+            read_service_certificate(phone, origin, None)
+            print("PASS paired downloads, matching public root and proxy authentication", flush=True)
+
+            _, refreshed = fixture_reply(app, "LINKS", "download")
+            assert not download(ios, expected=404)
+            assert download(refreshed) == root
+            fixture_reply(app, "REVOKED", "revoke")
+            assert not download(refreshed, proxied=True, expected=404)
+            print("PASS refreshed and revoked download links", flush=True)
+
+            original_root = Path("ca.der").read_bytes()
+            original_leaf = ssl.PEM_cert_to_DER_cert(Path("leaf.crt").read_text())
+            assert read_service_certificate(phone, origin, original_root, authorization) == original_leaf
+            fixture_reply(app, "UPDATED", "enable")
+            mobile_leaf = read_service_certificate(phone, origin, root, authorization)
+            assert mobile_leaf != original_leaf and public_key(mobile_leaf) == public_key(original_leaf)
+            assert read_service_certificate(mac, origin, original_root) == original_leaf
+            print("PASS paired TLS uses the downloaded CA and original service key, Mac retains original chain", flush=True)
+
+            count = len(origin.received)
+            try:
+                read_service_certificate(phone, origin, original_root, authorization)
+            except ssl.SSLCertVerificationError:
+                assert len(origin.received) == count
+            else:
+                raise AssertionError("Unexpected trust of phone certificate under origin CA")
+            fixture_reply(app, "UPDATED", "disable")
+            assert read_service_certificate(phone, origin, original_root, authorization) == original_leaf
+            print("PASS incorrect phone trust rejected and mobile CA disabled", flush=True)
+        finally:
+            if app.poll() is None:
+                app.terminate()
+
+
 def run():
     make_certificates()
     build_probe()
@@ -146,6 +264,7 @@ def run():
             for case in ["wrong SAN", "untrusted", "different leaf", "verified HTTPS", "wrong Host", "absolute URI"]:
                 check(server, case)
                 print("PASS", case, flush=True)
+            check_mobile(server)
         finally:
             server.shutdown()
 

@@ -14,6 +14,8 @@ final class ProxyEngine: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.packetscope.proxy", qos: .userInitiated)
     private var listener: NWListener?
     private var mobileListener: NWListener?
+    private var mobileCertificate: MobileCertificateDownload?
+    private var mobileAuthority: MobileCertificateAuthority?
     private var clients: [UUID: ProxyConnection] = [:]
     private var onState: (@Sendable (ProxyState) -> Void)?
     private var onMobileState: (@Sendable (ProxyState) -> Void)?
@@ -125,6 +127,18 @@ final class ProxyEngine: @unchecked Sendable {
         queue.async { [self] in shutdownMobile() }
     }
 
+    func updateMobileCertificate(_ download: MobileCertificateDownload?) {
+        queue.async { [self] in
+            if mobileListener != nil { mobileCertificate = download }
+        }
+    }
+
+    func useMobileAuthority(_ authority: MobileCertificateAuthority?) {
+        queue.async { [self] in
+            if mobileListener != nil { mobileAuthority = authority }
+        }
+    }
+
     func updateRules(_ rules: ProxyRuleSet) {
         queue.async { [self] in self.rules = rules }
     }
@@ -178,6 +192,8 @@ final class ProxyEngine: @unchecked Sendable {
     private func shutdownMobile(notify: Bool = true) {
         mobileListener?.cancel()
         mobileListener = nil
+        mobileCertificate = nil
+        mobileAuthority = nil
         let active = clients.values.filter(\.isMobile)
         active.forEach { $0.stop() }
         if notify { onMobileState?(.stopped) }
@@ -201,6 +217,8 @@ final class ProxyEngine: @unchecked Sendable {
         let client = ProxyConnection(
             id: id, client: connection, port: port, queue: queue, mobile: mobile,
             verified: verified,
+            currentMobileCertificate: { [weak self] in self?.mobileCertificate },
+            currentMobileAuthority: { [weak self] in mobile == nil ? nil : self?.mobileAuthority },
             currentExternalProxy: { [weak self] in self?.externalProxy },
             routeForHTTPS: { [weak self] host, port in self?.ownedHTTPS.first { $0.host == host.lowercased() && $0.port == port } },
             onDecryptedClient: { [weak self] connection, origin in
@@ -672,6 +690,8 @@ private final class ProxyConnection {
     private let port: UInt16
     private let queue: DispatchQueue
     private let mobile: MobileProxyConfiguration?
+    private let currentMobileCertificate: () -> MobileCertificateDownload?
+    private let currentMobileAuthority: () -> MobileCertificateAuthority?
     private let hasConnectingUpstream: () -> Bool
     private let verified: VerifiedHTTPSOrigin?
     private let currentExternalProxy: () -> LoopbackHTTPProxy?
@@ -725,6 +745,8 @@ private final class ProxyConnection {
         queue: DispatchQueue,
         mobile: MobileProxyConfiguration?,
         verified: VerifiedHTTPSOrigin?,
+        currentMobileCertificate: @escaping () -> MobileCertificateDownload?,
+        currentMobileAuthority: @escaping () -> MobileCertificateAuthority?,
         currentExternalProxy: @escaping () -> LoopbackHTTPProxy?,
         routeForHTTPS: @escaping (String, UInt16) -> OwnedHTTPSRoute?,
         onDecryptedClient: @escaping (NWConnection, VerifiedHTTPSOrigin) -> Void,
@@ -739,6 +761,8 @@ private final class ProxyConnection {
         self.port = port
         self.queue = queue
         self.mobile = mobile
+        self.currentMobileCertificate = currentMobileCertificate
+        self.currentMobileAuthority = currentMobileAuthority
         self.verified = verified
         self.ownedRouteID = verified?.route.id
         self.currentExternalProxy = currentExternalProxy
@@ -854,15 +878,43 @@ private final class ProxyConnection {
     private func beginRequest(head: Data, remainder: Data, clientEOF: Bool) {
         do {
             let block = try HTTPHeaderBlock(head)
-            if let mobile, verified == nil, !mobile.authorizes(block.values("proxy-authorization")) {
-                fail(.authenticationRequired)
-                return
-            }
             let parts = block.startLine.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
             guard parts.count == 3, HTTPHeaderBlock.isToken(parts[0]), !parts[1].isEmpty,
                   parts[1].utf8.allSatisfy({ (33...126).contains($0) }),
                   ["HTTP/1.1", "HTTP/1.0"].contains(parts[2]) else { throw ProxyFailure.badRequest }
             let (method, target, version) = (parts[0], parts[1], parts[2])
+            if let mobile, verified == nil {
+                // The listener has already checked the peer IP. Look up the grant now,
+                // since a browser may open a connection before a QR code is refreshed.
+                let route = MobileCertificateDownload.route(current: currentMobileCertificate(),
+                    configuration: mobile, port: port, method: method, target: target, hosts: block.values("host"))
+                switch route {
+                case .proxy:
+                    guard mobile.authorizes(block.values("proxy-authorization")) else {
+                        throw ProxyFailure.authenticationRequired
+                    }
+                case .notFound:
+                    respond(status: 404, reason: "Not Found", headers: [
+                        CaptureHeader(name: "Content-Length", value: "0"),
+                        CaptureHeader(name: "Cache-Control", value: "no-store"),
+                        CaptureHeader(name: "Connection", value: "close")
+                    ], body: Data())
+                    return
+                case let .download(file):
+                    guard case .complete = try block.bodyMode(response: false),
+                          block.values("upgrade").isEmpty, remainder.isEmpty else { throw ProxyFailure.badRequest }
+                    let headers = [
+                        CaptureHeader(name: "Content-Type", value: file.contentType),
+                        CaptureHeader(name: "Content-Disposition", value: "attachment; filename=\"\(file.name)\""),
+                        CaptureHeader(name: "Content-Length", value: String(file.data.count)),
+                        CaptureHeader(name: "Cache-Control", value: "no-store"),
+                        CaptureHeader(name: "X-Content-Type-Options", value: "nosniff"),
+                        CaptureHeader(name: "Connection", value: "close")
+                    ]
+                    respond(status: 200, reason: "OK", headers: headers, body: method == "HEAD" ? Data() : file.data)
+                    return
+                }
+            }
             let destination = try HTTPDestination(block: block, method: method, target: target, version: version, ownedRoute: verified?.route)
             let isTunnel = method == "CONNECT"
             if isTunnel, !isMobile, hasConnectingUpstream(), Self.isOwnLoopbackConnection(client, port: port) {
@@ -1045,9 +1097,10 @@ private final class ProxyConnection {
     private func prepareOwnedTLS(_ route: OwnedHTTPSRoute, origin: NWConnection, remainder: Data, clientEOF: Bool) {
         pendingOrigin = origin
         origin.stateUpdateHandler = nil
-        let parameters = route.serverParameters()
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         do {
+            let phoneIdentity = try currentMobileAuthority()?.identity(for: route)
+            let parameters = route.serverParameters(mobileIdentity: phoneIdentity)
+            parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
             let listener = try NWListener(using: parameters)
             localTLSListener = listener
             // Accept and outbound ready callbacks can arrive in either order.

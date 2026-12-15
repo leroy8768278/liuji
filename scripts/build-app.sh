@@ -4,6 +4,11 @@ set -euo pipefail
 project_dir="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$project_dir"
 
+# Some Command Line Tools releases omit the SwiftUI macro plug-in.
+if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app/Contents/Developer ]]; then
+    export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+fi
+
 native_only=false
 if [[ $# -eq 1 && $1 == --native ]]; then
     native_only=true
@@ -50,7 +55,8 @@ if "$native_only"; then
     install -m 0755 "$native_binary" "$binary"
 else
     xcrun lipo -create "$arm_binary" "$intel_binary" -output "$binary"
-    xcrun lipo "$binary" -verify_arch arm64 x86_64
+    xcrun lipo "$binary" -verify_arch arm64
+    xcrun lipo "$binary" -verify_arch x86_64
     chmod 0755 "$binary"
 fi
 swift "$project_dir/scripts/generate-app-icon.swift" "$iconset"
@@ -78,9 +84,9 @@ cat > "$contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.5.0</string>
+    <string>0.6.0</string>
     <key>CFBundleVersion</key>
-    <string>5</string>
+    <string>6</string>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>
@@ -139,7 +145,7 @@ cat > "$contents/Info.plist" <<'PLIST'
         </dict>
     </array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>流迹需要连接局域网中的开发服务，以转发通过本机代理发送的请求。</string>
+    <string>流迹在局域网内为已配对的手机提供代理和调试证书下载，并连接开发服务。</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.developer-tools</string>
     <key>LSMinimumSystemVersion</key>
