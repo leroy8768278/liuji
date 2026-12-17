@@ -4,16 +4,10 @@ import Network
 import Security
 import SwiftUI
 
-struct MobileProxyConfiguration: Sendable {
-    let id = UUID()
-    let listenAddress: String
-    let clientAddress: String
-    let username: String
-    let password: String
-    private let interface: MobileProxyInterface
+struct MobileProxyPassword: Sendable {
+    let value: String
 
-    init(interface: MobileProxyInterface, clientAddress: String) throws {
-        let client = try interface.validatedClient(clientAddress)
+    init() throws {
         var random = [UInt8](repeating: 0, count: 18)
         let status = random.withUnsafeMutableBytes { bytes in
             guard let address = bytes.baseAddress else { return errSecParam }
@@ -21,13 +15,30 @@ struct MobileProxyConfiguration: Sendable {
         }
         guard status == errSecSuccess else { throw MobileProxyError.randomnessUnavailable }
 
+        value = Data(random).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+    }
+}
+
+struct MobileProxyConfiguration: Sendable {
+    let id = UUID()
+    let listenAddress: String
+    let clientAddress: String
+    let username: String
+    let password: String
+    let setup: MobileAutoSetup?
+    private let interface: MobileProxyInterface
+
+    init(interface: MobileProxyInterface, clientAddress: String, pairingPassword: MobileProxyPassword? = nil,
+         setup: MobileAutoSetup? = nil) throws {
+        self.setup = setup
+        let client = try interface.validatedClient(clientAddress)
         self.interface = interface
         listenAddress = interface.address
         self.clientAddress = client.description
         username = "liuji"
-        password = Data(random).base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
+        password = try (pairingPassword ?? MobileProxyPassword()).value
     }
 
     func authorizes(_ headerValues: [String]) -> Bool {
@@ -169,6 +180,9 @@ private enum MobileProxyError: LocalizedError {
 
 struct MobileProxySheet: View {
     @ObservedObject var store: CaptureStore
+    @ObservedObject private var pairing: MobilePairingController
+    @State private var useQRCode = true
+    @State private var network = MobileWiFiOptions()
     @Environment(\.dismiss) private var dismiss
     @State private var interfaces: [MobileProxyInterface] = []
     @State private var selectedInterfaceID: String?
@@ -176,6 +190,11 @@ struct MobileProxySheet: View {
     @State private var startError: String?
     @State private var lastCopied: String?
     @State private var showingCertificate = false
+
+    init(store: CaptureStore) {
+        self.store = store
+        self.pairing = store.mobilePairing
+    }
 
     private var selectedInterface: MobileProxyInterface? {
         interfaces.first { $0.id == selectedInterfaceID }
@@ -186,7 +205,7 @@ struct MobileProxySheet: View {
         return false
     }
 
-    private var editable: Bool { store.mobileState != .starting && !mobileRunning }
+    private var editable: Bool { store.mobileState != .starting && !mobileRunning && !pairing.approved }
 
     private var peerError: String? {
         guard !clientAddress.isEmpty, let selectedInterface else { return nil }
@@ -195,6 +214,16 @@ struct MobileProxySheet: View {
 
     private var canStart: Bool {
         store.isRunning && editable && selectedInterface != nil && !clientAddress.isEmpty && peerError == nil
+    }
+
+    private var setupNetwork: MobileWiFiOptions {
+        if network.encryption == "Enterprise" { return MobileWiFiOptions(enterprise: true) }
+        return network
+    }
+
+    private var invalidProfile: Bool {
+        guard pairing.session?.android == false, !setupNetwork.ssid.isEmpty, !setupNetwork.enterprise else { return false }
+        return (try? setupNetwork.profile()) == nil
     }
 
     var body: some View {
@@ -207,15 +236,38 @@ struct MobileProxySheet: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+            } else {
+                Picker("接入方式", selection: $useQRCode) {
+                    Text("扫码接入").tag(true)
+                    Text("手动接入").tag(false)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .disabled(!editable)
             }
             if mobileRunning && showingCertificate {
                 MobileCertificatePane(store: store)
             } else {
                 interfaceSection
-                if case let .running(port) = store.mobileState, let configuration = store.mobileConfiguration {
-                    credentials(configuration, port: port)
+                if useQRCode && !mobileRunning {
+                    MobilePairingPane(pairing: pairing, hasInterface: selectedInterface != nil, refresh: generateCode)
+                    if let session = pairing.session, session.clientAddress != nil, !pairing.approved {
+                        MobileSetupOptionsView(network: $network, android: session.android)
+                    }
+                } else {
+                    if case let .running(port) = store.mobileState, let configuration = store.mobileConfiguration {
+                        if let setup = configuration.setup {
+                            MobileSetupStatusView(setup: setup)
+                            DisclosureGroup("手动代理参数") { credentials(configuration, port: port) }
+                                .font(.system(size: 12))
+                        } else {
+                            credentials(configuration, port: port)
+                            instructions
+                        }
+                    } else {
+                        instructions
+                    }
                 }
-                instructions
             }
             footer
         }
@@ -228,7 +280,15 @@ struct MobileProxySheet: View {
             if let configuration = store.mobileConfiguration { clientAddress = configuration.clientAddress }
             refreshInterfaces()
         }
+        .onDisappear {
+            if !pairing.approved { pairing.stop() }
+        }
+        .onChange(of: useQRCode) { _, _ in pairing.stop() }
+        .onChange(of: selectedInterfaceID) { _, _ in
+            if !pairing.approved { pairing.stop() }
+        }
         .onChange(of: store.mobileState) { _, _ in
+            if let configuration = store.mobileConfiguration { clientAddress = configuration.clientAddress }
             lastCopied = nil
             if !mobileRunning { showingCertificate = false }
         }
@@ -244,8 +304,8 @@ struct MobileProxySheet: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text("手机接入").font(.system(size: 20, weight: .semibold)).accessibilityAddTraits(.isHeader)
-                Text(mobileRunning ? "已为 \(clientAddress) 开启代理，请保持手机和 Mac 连接同一 Wi-Fi。" :
-                     "让手机和 Mac 连接同一个 Wi-Fi，并填写手机的 IPv4 地址。")
+                Text(mobileRunning ? "已为 \(store.mobileConfiguration?.clientAddress ?? clientAddress) 开启代理，请保持手机和 Mac 连接同一 Wi-Fi。" :
+                     "请将手机和 Mac 连接到同一个可信的 Wi-Fi 网络。")
                     .font(.system(size: 12))
                     .foregroundStyle(WorkspaceTheme.muted)
             }
@@ -272,21 +332,23 @@ struct MobileProxySheet: View {
                 .help("刷新网卡")
             }
 
-            HStack(spacing: 9) {
-                Text("手机 IPv4")
-                TextField("手机 IPv4", text: $clientAddress, prompt: Text("例如 192.168.1.25"))
-                    .labelsHidden()
-                    .font(.system(size: 12, design: .monospaced))
-                    .textFieldStyle(.roundedBorder)
-                    .disableAutocorrection(true)
-                    .disabled(!editable)
-                    .onChange(of: clientAddress) { _, _ in startError = nil }
-            }
+            if !useQRCode || mobileRunning {
+                HStack(spacing: 9) {
+                    Text("手机 IPv4")
+                    TextField("手机 IPv4", text: $clientAddress, prompt: Text("例如 192.168.1.25"))
+                        .labelsHidden()
+                        .font(.system(size: 12, design: .monospaced))
+                        .textFieldStyle(.roundedBorder)
+                        .disableAutocorrection(true)
+                        .disabled(!editable)
+                        .onChange(of: clientAddress) { _, _ in startError = nil }
+                }
 
-            if let error = startError ?? peerError {
-                Label(error, systemImage: "exclamationmark.circle")
-                    .foregroundStyle(WorkspaceTheme.warning)
-                    .fixedSize(horizontal: false, vertical: true)
+                if let error = startError ?? peerError {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .foregroundStyle(WorkspaceTheme.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .font(.system(size: 12))
@@ -358,9 +420,21 @@ struct MobileProxySheet: View {
                 }
             }
             Spacer(minLength: 0)
-            Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+            Button(pairing.session != nil && !pairing.approved ? "取消" : "完成") { dismiss() }
+                .keyboardShortcut(.cancelAction)
             if mobileRunning {
                 Button("停止手机代理", action: store.stopMobile)
+            } else if useQRCode {
+                if !pairing.approved, pairing.session?.clientAddress != nil {
+                    Button("拒绝并刷新", action: generateCode)
+                    Button("确认接入") { pairing.approve(using: store, network: setupNetwork) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(store.isStopping || invalidProfile)
+                } else if pairing.session == nil {
+                    Button(pairing.error == nil ? "生成接入码" : "重新生成", action: generateCode)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(!editable || selectedInterface == nil || pairing.preparing || store.isStopping)
+                }
             } else if !store.isRunning {
                 Button("开启本机代理", action: store.start)
                     .keyboardShortcut(.defaultAction)
@@ -374,7 +448,14 @@ struct MobileProxySheet: View {
         .font(.system(size: 12))
     }
 
+    private func generateCode() {
+        guard let selectedInterface, editable else { return }
+        network = .current(selectedInterface.name)
+        pairing.start(interface: selectedInterface, store: store)
+    }
+
     private func refreshInterfaces() {
+        if !pairing.approved { pairing.stop() }
         interfaces = MobileProxyConfiguration.availableInterfaces()
         let activeAddress = store.mobileConfiguration?.listenAddress
         if let active = interfaces.first(where: { $0.address == activeAddress }) {

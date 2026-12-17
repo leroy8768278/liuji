@@ -64,6 +64,7 @@ struct MobileCertificateDownload: Sendable {
 
     enum Route {
         case proxy
+        case healthy
         case notFound
         case download(File)
     }

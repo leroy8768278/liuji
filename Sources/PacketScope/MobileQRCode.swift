@@ -1,8 +1,9 @@
 import CoreImage.CIFilterBuiltins
 import SwiftUI
 
-struct MobileCertificateQRCode: View {
+struct MobileQRCode: View {
     let url: URL
+    let label: String
     @Environment(\.displayScale) private var displayScale
     @State private var image: CGImage?
 
@@ -15,9 +16,9 @@ struct MobileCertificateQRCode: View {
                 Image(decorative: image, scale: displayScale)
                     .interpolation(.none)
                     .accessibilityElement()
-                    .accessibilityLabel("手机安装证书二维码，可用手机相机扫描或复制下载链接")
+                    .accessibilityLabel(label)
             } else {
-                Label("二维码生成失败，请复制下载链接", systemImage: "exclamationmark.triangle")
+                Label("二维码生成失败，请重试", systemImage: "exclamationmark.triangle")
                     .font(.callout)
                     .foregroundStyle(.black)
                     .padding(12)

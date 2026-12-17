@@ -81,6 +81,7 @@ final class CaptureStore: ObservableObject {
     @Published private(set) var recordingLimit: Int
     @Published private(set) var trafficOptions: ProxyTrafficOptions
     @Published private(set) var pendingBreakpoints: [UUID: CaptureSession] = [:]
+    let mobilePairing = MobilePairingController()
     @Published private(set) var mobileState: ProxyState = .stopped
     @Published private(set) var mobileConfiguration: MobileProxyConfiguration?
     @Published private(set) var mobileCertificateDownload: MobileCertificateDownload?
@@ -351,6 +352,7 @@ final class CaptureStore: ObservableObject {
     }
 
     private func clearMobilePairing() {
+        mobilePairing.stop()
         mobileConfiguration = nil
         mobileCertificateDownload = nil
         mobileAuthority = nil
@@ -396,7 +398,9 @@ final class CaptureStore: ObservableObject {
         UserDefaults.standard.set(data, forKey: Self.rulesPreference)
     }
 
-    func start() {
+    func start() { start(allowPortFallback: false) }
+
+    private func start(allowPortFallback: Bool) {
         guard !isRunning, !isStopping, state != .starting else { return }
         showLive()
         recordingEnabled = true
@@ -406,7 +410,7 @@ final class CaptureStore: ObservableObject {
         self.generation = generation
         discarded.removeAll()
         pendingBreakpoints.removeAll()
-        engine.start(port: configuredPort, onState: { [weak self] state in
+        engine.start(port: configuredPort, allowPortFallback: allowPortFallback, onState: { [weak self] state in
             DispatchQueue.main.async {
                 guard let self, self.generation == generation else { return }
                 self.state = state
@@ -475,11 +479,12 @@ final class CaptureStore: ObservableObject {
         return port
     }
 
-    private func readyListener() async throws -> UInt16 {
+    func readyListener(allowPortFallback: Bool = false) async throws -> UInt16 {
+        guard !isStopping else { throw CancellationError() }
         if case let .running(port) = state { return port }
         return try await withCheckedThrowingContinuation { continuation in
             listenerWaiters.append(continuation)
-            if state != .starting { start() }
+            if state != .starting { start(allowPortFallback: allowPortFallback) }
         }
     }
 

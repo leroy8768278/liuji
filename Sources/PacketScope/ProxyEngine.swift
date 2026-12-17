@@ -36,6 +36,7 @@ final class ProxyEngine: @unchecked Sendable {
 
     func start(
         port: UInt16,
+        allowPortFallback: Bool = false,
         onState: @escaping @Sendable (ProxyState) -> Void,
         onSession: @escaping @Sendable (CaptureSession) -> Void
     ) {
@@ -45,34 +46,45 @@ final class ProxyEngine: @unchecked Sendable {
             self.onCapture = onSession
             onState(.starting)
 
-            do {
-                let listener = try makeListener(host: "127.0.0.1", port: port)
-                self.listener = listener
-                listener.stateUpdateHandler = { [weak self, weak listener] state in
-                    guard let self, let listener, self.listener === listener else { return }
-                    switch state {
-                    case .ready:
-                        onState(.running(listener.port?.rawValue ?? port))
-                    case let .failed(error), let .waiting(error):
-                        self.shutdown()
-                        onState(.failed("无法监听本地代理端口。\(error.localizedDescription)"))
-                    default:
-                        break
-                    }
-                }
-                listener.newConnectionHandler = { [weak self, weak listener] connection in
-                    guard let self, let listener, self.listener === listener else {
-                        connection.cancel()
-                        return
-                    }
-                    self.accept(connection, port: listener.port?.rawValue ?? port, mobile: nil)
-                }
-                listener.start(queue: queue)
-            } catch {
-                shutdown()
-                onState(.failed("无法启动本地代理。\(error.localizedDescription)"))
+            bindLocal(port: port, allowPortFallback: allowPortFallback)
+        }
+    }
+
+    private func bindLocal(port: UInt16, allowPortFallback: Bool) {
+        guard let onState else { return }
+        let failed: @Sendable (Error) -> Void = { [weak self] error in
+            guard let self else { return }
+            if allowPortFallback, port != 0, error as? NWError == .posix(.EADDRINUSE) {
+                // Only a new QR session can opt in. Keep the configured port for the next launch.
+                self.listener?.cancel()
+                self.listener = nil
+                self.bindLocal(port: 0, allowPortFallback: false)
+            } else {
+                self.shutdown()
+                onState(.failed("无法监听本地代理端口。\(error.localizedDescription)"))
             }
         }
+
+        do {
+            let server = try makeListener(host: "127.0.0.1", port: port)
+            listener = server
+            server.stateUpdateHandler = { [weak self, weak server] state in
+                guard let self, let server, self.listener === server else { return }
+                switch state {
+                case .ready: onState(.running(server.port?.rawValue ?? port))
+                case let .failed(error), let .waiting(error): failed(error)
+                default: break
+                }
+            }
+            server.newConnectionHandler = { [weak self, weak server] connection in
+                guard let self, let server, self.listener === server else {
+                    connection.cancel()
+                    return
+                }
+                self.accept(connection, port: server.port?.rawValue ?? port, mobile: nil)
+            }
+            server.start(queue: queue)
+        } catch { failed(error) }
     }
 
     func startMobile(_ configuration: MobileProxyConfiguration, port: UInt16, onState: @escaping @Sendable (ProxyState) -> Void) {
@@ -281,7 +293,7 @@ private struct ProxyFailure: Error {
     }
 }
 
-private struct HTTPHeaderBlock {
+struct HTTPHeaderBlock {
     static let delimiter = Data([13, 10, 13, 10])
     static let limit = 64 * 1_024
 
@@ -315,7 +327,7 @@ private struct HTTPHeaderBlock {
         })
     }
 
-    func bodyMode(response: Bool) throws -> HTTPBody.Mode {
+    fileprivate func bodyMode(response: Bool) throws -> HTTPBody.Mode {
         let lengths = values("content-length").flatMap {
             $0.split(separator: ",", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
         }
@@ -886,9 +898,23 @@ private final class ProxyConnection {
             if let mobile, verified == nil {
                 // The listener has already checked the peer IP. Look up the grant now,
                 // since a browser may open a connection before a QR code is refreshed.
-                let route = MobileCertificateDownload.route(current: currentMobileCertificate(),
-                    configuration: mobile, port: port, method: method, target: target, hosts: block.values("host"))
+                let route: MobileCertificateDownload.Route
+                if target.contains(MobileAutoSetup.root) {
+                    guard case .complete = try block.bodyMode(response: false),
+                          block.values("upgrade").isEmpty, remainder.isEmpty else { throw ProxyFailure.badRequest }
+                    route = MobileAutoSetup.route(configuration: mobile, port: port, method: method,
+                                                  target: target, block: block)
+                } else {
+                    route = MobileCertificateDownload.route(current: currentMobileCertificate(),
+                        configuration: mobile, port: port, method: method, target: target, hosts: block.values("host"))
+                }
                 switch route {
+                case .healthy:
+                    respond(status: 204, reason: "No Content", headers: [
+                        CaptureHeader(name: "Cache-Control", value: "no-store"),
+                        CaptureHeader(name: "Connection", value: "close")
+                    ], body: Data())
+                    return
                 case .proxy:
                     guard mobile.authorizes(block.values("proxy-authorization")) else {
                         throw ProxyFailure.authenticationRequired

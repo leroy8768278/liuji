@@ -73,7 +73,7 @@ struct MobileCertificatePane: View {
                     .frame(width: 172, height: 172)
                     .background(WorkspaceTheme.sidebar)
             } else {
-                MobileCertificateQRCode(url: url)
+                MobileQRCode(url: url, label: "手机安装证书二维码，可用手机相机扫描或复制下载链接")
                     .overlay(Rectangle().strokeBorder(WorkspaceTheme.rule))
             }
             HStack(spacing: 12) {

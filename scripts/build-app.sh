@@ -41,6 +41,12 @@ contents="$staged_app/Contents"
 iconset="$staging_dir/PacketScope.iconset"
 mkdir -p "$contents/MacOS" "$contents/Resources" "$iconset"
 
+# Use an explicitly built, locally signed companion. Pure macOS builds can
+# still pair with an already installed Android app.
+helper="$project_dir/android-helper/build/Liuji-Android.apk"
+if [[ -f "$helper" ]]; then
+    install -m 0644 "$helper" "$contents/Resources/Liuji-Android.apk"
+fi
 install -m 0644 "$project_dir/LICENSE" "$contents/Resources/LICENSE.txt"
 sed 's/](LICENSE)/](LICENSE.txt)/g' "$project_dir/README.md" > "$contents/Resources/使用说明.md"
 mkdir -p "$contents/Resources/docs"
@@ -86,7 +92,7 @@ cat > "$contents/Info.plist" <<'PLIST'
     <key>CFBundleShortVersionString</key>
     <string>0.6.0</string>
     <key>CFBundleVersion</key>
-    <string>6</string>
+    <string>8</string>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>
@@ -145,7 +151,7 @@ cat > "$contents/Info.plist" <<'PLIST'
         </dict>
     </array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>流迹在局域网内为已配对的手机提供代理和调试证书下载，并连接开发服务。</string>
+    <string>流迹在局域网内为已确认的手机提供扫码配对、代理配置、助手与调试证书下载，并连接开发服务。</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.developer-tools</string>
     <key>LSMinimumSystemVersion</key>
