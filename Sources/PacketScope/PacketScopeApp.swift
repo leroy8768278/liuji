@@ -132,14 +132,21 @@ final class PacketScopeApplicationDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let store = captureStore, store.hasMacProxyBackup || store.macProxyBusy else { return .terminateNow }
+        guard let store = captureStore, store.hasMacProxyBackup || store.macProxyBusy ||
+            store.androidUSB.inProgress || store.androidUSB.needsRestore else { return .terminateNow }
         Task {
-            if await store.restoreMacProxyBeforeQuit() {
+            let usbOK = await store.androidUSB.stopAndWait()
+            let macOK = await store.restoreMacProxyBeforeQuit()
+            if usbOK && macOK {
                 sender.reply(toApplicationShouldTerminate: true)
             } else {
                 let alert = NSAlert()
                 alert.messageText = "尚未恢复原系统代理"
-                alert.informativeText = (store.macProxyMessage ?? "") + "\n如果现在退出，指向流迹的应用可能无法联网。下次打开流迹时会重试恢复。"
+                alert.informativeText = [
+                    usbOK ? nil : "请重新连接原 Android 手机，在「手机接入」中恢复手机代理。",
+                    macOK ? nil : (store.macProxyMessage ?? "下次打开流迹时会重试恢复 Mac 系统代理。"),
+                    "如果现在退出，指向流迹的应用可能无法联网。"
+                ].compactMap { $0 }.joined(separator: "\n")
                 alert.addButton(withTitle: "留在流迹")
                 alert.addButton(withTitle: "仍然退出")
                 sender.reply(toApplicationShouldTerminate: alert.runModal() == .alertSecondButtonReturn)

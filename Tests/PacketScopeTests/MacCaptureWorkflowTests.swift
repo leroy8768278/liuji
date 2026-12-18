@@ -61,6 +61,33 @@ final class MacCaptureWorkflowTests: XCTestCase {
     }
 
     @MainActor
+    func testManualPhoneStartFallsBackAndCanResumePausedRecording() async throws {
+        let context = try Fixture()
+        defer { context.clean() }
+        let (fd, occupied) = try reservedEndpoint()
+        defer { close(fd) }
+        context.store.setPort(occupied)
+        context.store.startForMobile()
+        try await wait { context.store.state != .starting }
+        XCTAssertTrue(context.store.isRunning)
+        XCTAssertGreaterThan(context.store.port, 0)
+        XCTAssertNotEqual(context.store.port, occupied)
+        XCTAssertEqual(context.store.configuredPort, occupied)
+        context.store.toggleRecording()
+        context.store.showExampleOrReturnToLive()
+        XCTAssertFalse(context.store.recordingEnabled)
+        XCTAssertNotEqual(context.store.source, .live)
+        context.store.resumeMobileCapture()
+        XCTAssertEqual(context.store.source, .live)
+        XCTAssertTrue(context.store.recordingEnabled)
+        XCTAssertFalse(context.store.hasMacProxyBackup)
+        XCTAssertTrue(context.prefs.route.matches(port: 7897))
+        context.store.stop()
+        try await wait { !context.store.isRunning && !context.store.isStopping }
+        XCTAssertEqual(context.store.port, occupied)
+    }
+
+    @MainActor
     func testRollsBackNewPreferencesWhenEffectiveRouteDoesNotChange() async throws {
         let context = try Fixture(keepOriginalRoute: true)
         defer { context.clean() }

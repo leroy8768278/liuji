@@ -19,7 +19,7 @@ struct SessionFindSheet: View {
                 ProgressView().controlSize(.small)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                placeholder("输入要查找的文字", hint: "搜索请求地址、标头和正文预览。")
+                placeholder("输入要查找的文字", hint: "搜索接入设备、请求地址、标头和正文预览。")
             }
 
             WorkspaceTheme.rule.frame(height: 1)
@@ -199,6 +199,7 @@ struct SessionFindIndex {
 
     init(_ session: CaptureSession) {
         var documents = [Document("请求地址", session.url)]
+        if let phone = session.phoneDevice { documents.append(Document("接入设备", phone.detail)) }
         documents += session.requestHeaders.map { Document("请求标头", "\($0.name): \($0.value)") }
         documents += session.responseHeaders.map { Document("响应标头", "\($0.name): \($0.value)") }
         var limited = false

@@ -13,9 +13,9 @@ final class MobilePairingSessionTests: XCTestCase {
         try MobilePairingSession(interface: wifi, port: 51888, now: now)
     }
 
-    private func request(_ session: MobilePairingSession) throws -> Data {
+    private func request(_ session: MobilePairingSession, target: String = "/pair") throws -> Data {
         let token = try XCTUnwrap(session.url.fragment?.split(separator: ".").first)
-        let lines = ["POST /pair HTTP/1.1", "Host: \(authority)", "Origin: http://\(authority)",
+        let lines = ["POST \(target) HTTP/1.1", "Host: \(authority)", "Origin: http://\(authority)",
                      "X-Liuji-Token: \(token)", "Content-Length: 0"]
         return Data(lines.joined(separator: "\r\n").utf8)
     }
@@ -27,6 +27,59 @@ final class MobilePairingSessionTests: XCTestCase {
         return response.subdata(in: end.upperBound..<response.endIndex)
     }
 
+    func testAbsoluteLocalPairingTargetUsesTheSameInvitation() throws {
+        var session = try invitation()
+        let absolute = "http://\(authority)/pair"
+        XCTAssertFalse(session.pageRequested)
+        for target in [absolute, "/pair"] {
+            let get = Data("GET \(target) HTTP/1.1\r\nHost: \(authority)".utf8)
+            let page = try body(session.respond(peer: other, head: get, now: now), status: 200)
+            XCTAssertEqual(page, Data(MobilePairingPage.html.utf8))
+            XCTAssertTrue(session.pageRequested)
+            XCTAssertNil(session.clientAddress)
+        }
+        let post = try request(session, target: absolute)
+        let direct = try request(session)
+        let pending = try body(session.respond(peer: phone, head: post, now: now), status: 202)
+        XCTAssertEqual(try body(session.respond(peer: phone, head: direct, now: now), status: 202), pending)
+        _ = try body(session.respond(peer: other, head: post, now: now), status: 404)
+        let approved = try session.approve(now: now)
+        _ = try body(session.respond(peer: phone, head: post, active: approved, proxyPort: 51234, now: now), status: 200)
+        _ = try body(session.respond(peer: phone, head: direct, now: now), status: 404)
+    }
+
+    func testAbsolutePairingTargetsDoNotRelaxHostOriginTokenOrPeerChecks() throws {
+        var session = try invitation()
+        let base = "http://\(authority)"
+        for target in ["http://example.invalid/pair", "http://\(wifi.address):51889/pair",
+                       "https://\(authority)/pair", "http://user@\(authority)/pair", "\(base)/pair/",
+                       "\(base)/pair?extra", "\(base)/pair#fragment", "\(base)/other/../pair", "\(base)/%70air"] {
+            let get = Data("GET \(target) HTTP/1.1\r\nHost: \(authority)".utf8)
+            let post = try request(session, target: target)
+            for head in [get, post] {
+                _ = try body(session.respond(peer: phone, head: head, now: now), status: 404)
+            }
+        }
+        let post = try request(session, target: "\(base)/pair")
+        let header = String(decoding: post, as: UTF8.self)
+        for invalid in [
+            header.replacingOccurrences(of: "Host: \(authority)", with: "Host: example.invalid"),
+            header.replacingOccurrences(of: "Origin: \(base)", with: "Origin: http://example.invalid"),
+            header.replacingOccurrences(of: "X-Liuji-Token: ", with: "X-Liuji-Token: invalid-"),
+            header + "\r\nHost: \(authority)"
+        ] {
+            for peer in [phone, "192.168.56.20"] {
+                _ = try body(session.respond(peer: peer, head: Data(invalid.utf8), now: now), status: 404)
+            }
+        }
+        _ = try body(session.respond(peer: "172.20.8.11", head: post, now: now), status: 404)
+        XCTAssertFalse(session.pageRequested)
+        XCTAssertNil(session.clientAddress)
+        _ = try body(session.respond(peer: "192.168.56.20", head: post, now: now), status: 202)
+        XCTAssertTrue(session.isCrossSubnet)
+        XCTAssertEqual(session.clientAddress, "192.168.56.20")
+    }
+
     func testOnlyApprovedPhoneReceivesSettingsOnceWhenItsProxyIsReady() throws {
         var session = try invitation()
         let fragment = try XCTUnwrap(session.url.fragment)
@@ -35,6 +88,7 @@ final class MobilePairingSessionTests: XCTestCase {
         XCTAssertEqual(prefix.count, 12)
         let get = Data("GET /pair HTTP/1.1\r\nHost: \(authority)".utf8)
         let page = try body(session.respond(peer: other, head: get, now: now), status: 200)
+        XCTAssertTrue(session.pageRequested)
         XCTAssertFalse(page.isEmpty)
         for part in fragment.split(separator: ".") { XCTAssertNil(page.range(of: Data(part.utf8))) }
         XCTAssertNil(session.clientAddress)
@@ -85,9 +139,11 @@ final class MobilePairingSessionTests: XCTestCase {
             header.replacingOccurrences(of: "Content-Length: 0", with: "Content-Length: 1"),
             header.replacingOccurrences(of: "/pair ", with: "/pair?extra ")
         ] {
-            _ = try body(session.respond(peer: phone, head: Data(invalid.utf8), now: now), status: 404)
+            for peer in [phone, "192.168.56.20"] {
+                _ = try body(session.respond(peer: peer, head: Data(invalid.utf8), now: now), status: 404)
+            }
         }
-        _ = try body(session.respond(peer: "192.168.56.20", head: head, now: now), status: 404)
+        _ = try body(session.respond(peer: "192.168.56.255", head: head, now: now), status: 404)
         XCTAssertNil(session.clientAddress)
     }
 

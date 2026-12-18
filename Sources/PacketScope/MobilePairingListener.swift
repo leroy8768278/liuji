@@ -11,9 +11,10 @@ final class MobilePairingListener {
     private static let maxHeadSize = 16 * 1024
     private static let delimiter = Data("\r\n\r\n".utf8)
 
-    func start(interface: MobileProxyInterface,
+    func start(interface: MobileProxyInterface, restrictedTo: String?,
                onReady: @escaping @MainActor @Sendable (UInt16) -> Void,
                onFailure: @escaping @MainActor @Sendable (String) -> Void,
+               onRejectedPeer: @escaping @MainActor @Sendable () -> Void,
                handle: @escaping Handler) throws {
         stop()
         guard MobileProxyConfiguration.availableInterfaces().contains(interface),
@@ -54,8 +55,9 @@ final class MobilePairingListener {
                     return
                 }
                 let peer = remote.rawValue.map(String.init).joined(separator: ".")
-                guard interface.validateClientAddress(peer) == nil else {
+                guard interface.pairingScope(for: peer, restrictedTo: restrictedTo) != nil else {
                     connection.cancel()
+                    onRejectedPeer()
                     return
                 }
                 let id = UUID()

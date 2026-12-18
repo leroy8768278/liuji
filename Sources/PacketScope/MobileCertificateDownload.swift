@@ -31,7 +31,7 @@ struct MobileCertificateDownload: Sendable {
         self.profile = try Self.makeProfile(certificateDER)
     }
 
-    private static func makeProfile(_ certificate: Data) throws -> Data {
+    static func makeProfile(_ certificate: Data) throws -> Data {
         // Give repeated installs of the same CA a stable profile identifier.
         let fingerprint = SHA256.hash(data: certificate).map { String(format: "%02x", $0) }.joined()
         let identifier = "local.packetscope.mac.ca." + fingerprint

@@ -7,6 +7,7 @@ import Security
 /// certificate are one Keychain item, so two launches cannot mix identities.
 struct MobileCertificateAuthority: Sendable {
     private let signer: P256.Signing.PrivateKey
+    private let identities = IdentityCache()
     let certificateDER: Data
     let name: String
 
@@ -91,25 +92,47 @@ struct MobileCertificateAuthority: Sendable {
         return OwnedHTTPSError("无法访问流迹手机调试证书，请检查登录钥匙串。\(message)")
     }
 
-    // Called only after the upstream TLS handshake has verified the pinned
-    // leaf. Reuse the exact server key held by the imported PKCS#12 identity.
+    // Called only after verifying the upstream TLS connection. Use temporary
+    // keys for authorized mobile test hosts, never the origin's private key.
     func identity(for route: OwnedHTTPSRoute) throws -> sec_identity_t {
-        guard let original = sec_identity_copy_ref(route.identity)?.takeRetainedValue() else {
+        guard let imported = route.identity else {
+            return try identities.cached(host: route.host) {
+                let attributes: [String: Any] = [
+                    kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+                    kSecAttrKeySizeInBits as String: 256,
+                    kSecAttrIsPermanent as String: false
+                ]
+                guard let key = SecKeyCreateRandomKey(attributes as CFDictionary, nil) else {
+                    throw OwnedHTTPSError("无法创建手机 HTTPS 调试的临时密钥。")
+                }
+                return try signedIdentity(host: route.host, key: key)
+            }
+        }
+
+        // Preserve the key and leaf pin of a separately imported service
+        // identity. Never retain that identity in the temporary-key cache.
+        guard let original = sec_identity_copy_ref(imported)?.takeRetainedValue() else {
             throw OwnedHTTPSError("无法读取自有服务的身份。")
         }
         var serverKey: SecKey?
-        guard SecIdentityCopyPrivateKey(original, &serverKey) == errSecSuccess, let serverKey,
-              let publicKey = SecKeyCopyPublicKey(serverKey) else {
+        guard SecIdentityCopyPrivateKey(original, &serverKey) == errSecSuccess, let serverKey else {
             throw OwnedHTTPSError("无法读取自有服务的密钥。")
         }
+        return try signedIdentity(host: route.host, key: serverKey)
+    }
+
+    private func signedIdentity(host: String, key: SecKey) throws -> sec_identity_t {
+        guard let publicKey = SecKeyCopyPublicKey(key) else {
+            throw OwnedHTTPSError("无法读取 HTTPS 调试证书的公钥。")
+        }
         let san: Data
-        if let ip = IPv4Address(route.host) {
+        if let ip = IPv4Address(host) {
             san = X509.wrap(0x87, ip.rawValue)
         } else {
-            san = X509.wrap(0x82, Data(route.host.utf8))
+            san = X509.wrap(0x82, Data(host.utf8))
         }
         let der = try X509.certificate(
-            issuer: X509.commonName(name), subject: X509.commonName(String(route.host.prefix(64))),
+            issuer: X509.commonName(name), subject: X509.commonName(String(host.prefix(64))),
             publicKey: try X509.subjectKey(publicKey),
             extensions: [
                 X509.ext(19, X509.sequence(), critical: true), // CA = false
@@ -120,11 +143,34 @@ struct MobileCertificateAuthority: Sendable {
             ], days: 1, signer: signer
         )
         guard let leaf = SecCertificateCreateWithData(nil, der as CFData),
-              let identity = SecIdentityCreate(nil, leaf, serverKey),
+              let identity = SecIdentityCreate(nil, leaf, key),
               let result = sec_identity_create_with_certificates(identity, [leaf] as CFArray) else {
             throw OwnedHTTPSError("无法载入自有服务的手机调试证书。")
         }
         return result
+    }
+
+    // In-memory cache scoped to this CA. Refresh well before the one-day
+    // validity ends, and never reuse a leaf if the system clock went back.
+    private final class IdentityCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: (created: Date, identity: sec_identity_t)] = [:]
+
+        func cached(host: String, create: () throws -> sec_identity_t) rethrows -> sec_identity_t {
+            lock.lock()
+            defer { lock.unlock() }
+            let now = Date()
+            if let entry = entries[host], (0..<43_200).contains(now.timeIntervalSince(entry.created)) {
+                return entry.identity
+            }
+            let identity = try create()
+            if entries[host] == nil, entries.count >= 128,
+               let oldest = entries.min(by: { $0.value.created < $1.value.created }) {
+                entries.removeValue(forKey: oldest.key)
+            }
+            entries[host] = (now, identity)
+            return identity
+        }
     }
 }
 

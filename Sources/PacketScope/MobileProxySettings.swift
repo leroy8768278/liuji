@@ -28,15 +28,17 @@ struct MobileProxyConfiguration: Sendable {
     let username: String
     let password: String
     let setup: MobileAutoSetup?
-    private let interface: MobileProxyInterface
+    let restrictedTo: String?
+    let interface: MobileProxyInterface
 
     init(interface: MobileProxyInterface, clientAddress: String, pairingPassword: MobileProxyPassword? = nil,
-         setup: MobileAutoSetup? = nil) throws {
+         setup: MobileAutoSetup? = nil, restrictedTo: String? = nil) throws {
         self.setup = setup
-        let client = try interface.validatedClient(clientAddress)
+        let client = try interface.validatedClient(clientAddress, restrictedTo: restrictedTo)
+        self.restrictedTo = restrictedTo
         self.interface = interface
         listenAddress = interface.address
-        self.clientAddress = client.description
+        self.clientAddress = client.address.description
         username = "liuji"
         password = try (pairingPassword ?? MobileProxyPassword()).value
     }
@@ -90,26 +92,48 @@ struct MobileProxyInterface: Hashable, Identifiable, Sendable {
 
     var id: String { "\(name):\(address)/\(prefixLength)" }
 
-    func validateClientAddress(_ address: String) -> String? {
+    func validateClientAddress(_ address: String, restrictedTo: String? = nil) -> String? {
         do {
-            _ = try validatedClient(address)
+            _ = try validatedClient(address, restrictedTo: restrictedTo)
             return nil
         } catch {
             return error.localizedDescription
         }
     }
 
-    fileprivate func validatedClient(_ input: String) throws -> MobileIPv4Address {
+    enum PairingScope { case local, routed }
+
+    // Only the temporary QR listener accepts routed candidates without a preset IP.
+    // This check is not authorization to use the proxy.
+    func pairingScope(for peer: String, restrictedTo: String?) -> PairingScope? {
+        guard let candidate = try? validatedClient(peer, restrictedTo: restrictedTo, forInvitation: true),
+              candidate.address.description == peer else { return nil }
+        return candidate.scope
+    }
+
+    fileprivate func validatedClient(_ input: String, restrictedTo: String?, forInvitation: Bool = false)
+        throws -> (address: MobileIPv4Address, scope: PairingScope) {
         guard let server = MobileIPv4Address(address), let privatePrefix = server.privatePrefix,
               let mask = MobileIPv4Address.subnetMask(prefixLength), prefixLength >= privatePrefix,
               server.isUsable(in: mask) else { throw MobileProxyError.interfaceUnavailable }
-        guard let client = MobileIPv4Address(input.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let client = MobileIPv4Address(text), client.description == text else {
             throw MobileProxyError.malformedClient
         }
         guard client.bits != server.bits else { throw MobileProxyError.sameAddress }
-        guard client.privatePrefix != nil, client.bits & mask == server.bits & mask,
-              client.isUsable(in: mask) else { throw MobileProxyError.differentSubnet }
-        return client
+        // An explicit restriction replaces the local-subnet scope, never adds to it.
+        // Check this before the subnet test, including for same-subnet peers.
+        if let restrictedTo, restrictedTo != text { throw MobileProxyError.wrongClient }
+        guard client.privatePrefix == privatePrefix else { throw MobileProxyError.differentSubnet }
+        if client.bits & mask == server.bits & mask {
+            guard client.isUsable(in: mask) else { throw MobileProxyError.differentSubnet }
+            return (client, .local)
+        }
+        guard restrictedTo != nil || forInvitation else { throw MobileProxyError.differentSubnet }
+        // No remote prefix is known. Do not accept likely network/broadcast endpoints.
+        let last = client.bits & 255
+        guard last != 0, last != 255 else { throw MobileProxyError.malformedClient }
+        return (client, .routed)
     }
 }
 
@@ -165,23 +189,29 @@ private struct MobileIPv4Address {
 }
 
 private enum MobileProxyError: LocalizedError {
-    case interfaceUnavailable, malformedClient, sameAddress, differentSubnet, randomnessUnavailable
+    case interfaceUnavailable, malformedClient, sameAddress, wrongClient, differentSubnet, randomnessUnavailable
 
     var errorDescription: String? {
         switch self {
         case .interfaceUnavailable: "该网卡没有可用于手机代理的私有 IPv4 地址。"
         case .malformedClient: "输入手机在当前 Wi-Fi 上的 IPv4 地址。"
         case .sameAddress: "填写手机的地址，须与 Mac 地址不同。"
-        case .differentSubnet: "手机须使用与选定网卡处于同一私有子网的单播地址。"
+        case .wrongClient: "只允许指定的手机 IP 接入。"
+        case .differentSubnet: "手机与 Mac 不在同一子网。可信内网允许互访时，可勾选「仅允许指定手机 IP」。两端须在同一私有地址段。"
         case .randomnessUnavailable: "无法生成本次接入密码。"
         }
     }
 }
 
 struct MobileProxySheet: View {
+    private enum AccessMode { case lab, qr, manual }
+
     @ObservedObject var store: CaptureStore
     @ObservedObject private var pairing: MobilePairingController
-    @State private var useQRCode = true
+    @ObservedObject private var usb: AndroidUSBController
+    @State private var confirmUSB = false
+    @State private var pinPhone = false
+    @State private var accessMode: AccessMode
     @State private var network = MobileWiFiOptions()
     @Environment(\.dismiss) private var dismiss
     @State private var interfaces: [MobileProxyInterface] = []
@@ -190,11 +220,20 @@ struct MobileProxySheet: View {
     @State private var startError: String?
     @State private var lastCopied: String?
     @State private var showingCertificate = false
+    @State private var confirmSwitch = false
 
     init(store: CaptureStore) {
         self.store = store
         self.pairing = store.mobilePairing
+        self.usb = store.androidUSB
+        let single = store.labInterface == nil && (store.mobileConfiguration != nil ||
+            store.mobilePairing.session != nil || store.androidUSB.inProgress || store.androidUSB.needsRestore)
+        _showingCertificate = State(initialValue: store.labInterface != nil && store.labHTTPSSeed != nil)
+        _accessMode = State(initialValue: single ? .qr : .lab)
     }
+
+    private var useQRCode: Bool { accessMode == .qr }
+    private var multiple: Bool { accessMode == .lab || store.labInterface != nil }
 
     private var selectedInterface: MobileProxyInterface? {
         interfaces.first { $0.id == selectedInterfaceID }
@@ -205,11 +244,19 @@ struct MobileProxySheet: View {
         return false
     }
 
-    private var editable: Bool { store.mobileState != .starting && !mobileRunning && !pairing.approved }
+    private var editable: Bool { store.mobileState != .starting && !mobileRunning && !pairing.approved && !usb.inProgress }
+
+    private var restrictedTo: String? {
+        pinPhone ? clientAddress.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+    }
+
+    private var validScope: Bool {
+        !pinPhone || (restrictedTo?.isEmpty == false && peerError == nil)
+    }
 
     private var peerError: String? {
-        guard !clientAddress.isEmpty, let selectedInterface else { return nil }
-        return selectedInterface.validateClientAddress(clientAddress)
+        guard !mobileRunning, !clientAddress.isEmpty, let selectedInterface else { return nil }
+        return selectedInterface.validateClientAddress(clientAddress, restrictedTo: restrictedTo)
     }
 
     private var canStart: Bool {
@@ -231,21 +278,29 @@ struct MobileProxySheet: View {
             header
             if mobileRunning {
                 Picker("手机接入步骤", selection: $showingCertificate) {
-                    Text("代理配置").tag(false)
-                    Label("扫码安装证书", systemImage: "qrcode").tag(true)
+                    Text(multiple ? "设备与代理" : "代理配置").tag(false)
+                    if multiple {
+                        Text("证书与 HTTPS").tag(true)
+                    } else {
+                        Label("扫码安装证书", systemImage: "qrcode").tag(true)
+                    }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
             } else {
-                Picker("接入方式", selection: $useQRCode) {
-                    Text("扫码接入").tag(true)
-                    Text("手动接入").tag(false)
+                Picker("接入方式", selection: $accessMode) {
+                    Text("多设备 · 固定端口").tag(AccessMode.lab)
+                    Text("扫码接入").tag(AccessMode.qr)
+                    Text("单机手动 / USB").tag(AccessMode.manual)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .disabled(!editable)
             }
-            if mobileRunning && showingCertificate {
+            if multiple {
+                MobileLabPane(store: store, interfaces: interfaces, selectedInterfaceID: $selectedInterfaceID,
+                              refresh: refreshInterfaces, showingCertificate: $showingCertificate)
+            } else if mobileRunning && showingCertificate {
                 MobileCertificatePane(store: store)
             } else {
                 interfaceSection
@@ -256,39 +311,76 @@ struct MobileProxySheet: View {
                     }
                 } else {
                     if case let .running(port) = store.mobileState, let configuration = store.mobileConfiguration {
-                        if let setup = configuration.setup {
+                        connectionStatus
+                        if usb.active || usb.busy {
+                            Text("手机请求通过本机临时转发，继续使用本次代理认证。无需安装应用或启用 VPN。")
+                                .font(.system(size: 12)).foregroundStyle(WorkspaceTheme.muted)
+                        } else if let setup = configuration.setup {
                             MobileSetupStatusView(setup: setup)
                             DisclosureGroup("手动代理参数") { credentials(configuration, port: port) }
                                 .font(.system(size: 12))
                         } else {
                             credentials(configuration, port: port)
-                            instructions
+                            DisclosureGroup("手动配置说明") { instructions }.font(.system(size: 12))
                         }
                     } else {
                         instructions
                     }
                 }
             }
-            footer
+            if !multiple {
+                if !showingCertificate { usbControls }
+                footer
+            }
         }
         .padding(22)
-        .frame(width: 540)
+        .frame(width: multiple ? 610 : 540)
         .foregroundStyle(WorkspaceTheme.ink)
         .background(WorkspaceTheme.canvas)
         .tint(WorkspaceTheme.accent)
         .onAppear {
-            if let configuration = store.mobileConfiguration { clientAddress = configuration.clientAddress }
+            if let configuration = store.mobileConfiguration {
+                clientAddress = configuration.clientAddress
+                pinPhone = pairing.restriction(on: configuration.interface) != nil
+            }
             refreshInterfaces()
         }
         .onDisappear {
             if !pairing.approved { pairing.stop() }
         }
-        .onChange(of: useQRCode) { _, _ in pairing.stop() }
+        .onChange(of: restrictedTo) { _, address in
+            startError = nil
+            if !pairing.approved && !mobileRunning && pairing.requestedRestriction != address {
+                pairing.stop()
+            }
+        }
+        .onChange(of: useQRCode) { _, enabled in
+            if !enabled { pairing.stop() }
+        }
+        .alert("停止当前手机代理并生成新接入码？", isPresented: $confirmSwitch) {
+            Button("取消", role: .cancel) {}
+            Button("停止并生成接入码") {
+                store.stopMobile()
+                accessMode = .qr
+                showingCertificate = false
+                generateCode()
+            }
+        } message: {
+            Text("请先在手机上恢复之前的 Wi-Fi 代理设置，避免浏览器继续使用已失效的端口。本次密码和连接将失效，已有会话保留。")
+        }
         .onChange(of: selectedInterfaceID) { _, _ in
             if !pairing.approved { pairing.stop() }
+            if !mobileRunning && !pairing.approved, let selectedInterface {
+                let previous = pairing.restriction(on: selectedInterface)
+                pinPhone = previous != nil
+                clientAddress = previous ?? ""
+            }
         }
         .onChange(of: store.mobileState) { _, _ in
-            if let configuration = store.mobileConfiguration { clientAddress = configuration.clientAddress }
+            if let configuration = store.mobileConfiguration {
+                clientAddress = configuration.clientAddress
+                pinPhone = pairing.restriction(on: configuration.interface) != nil
+            }
             lastCopied = nil
             if !mobileRunning { showingCertificate = false }
         }
@@ -304,8 +396,9 @@ struct MobileProxySheet: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text("手机接入").font(.system(size: 20, weight: .semibold)).accessibilityAddTraits(.isHeader)
-                Text(mobileRunning ? "已为 \(store.mobileConfiguration?.clientAddress ?? clientAddress) 开启代理，请保持手机和 Mac 连接同一 Wi-Fi。" :
-                     "请将手机和 Mac 连接到同一个可信的 Wi-Fi 网络。")
+                Text(multiple ? "多台手机共用一个代理地址。请确保手机与 Mac 在可信内网中互通。" :
+                     mobileRunning ? "正在监听，限手机 \(store.mobileConfiguration?.clientAddress ?? clientAddress) 使用。请保持连接同一 Wi-Fi。" :
+                     "请确保手机和 Mac 能在可信内网中互相访问。")
                     .font(.system(size: 12))
                     .foregroundStyle(WorkspaceTheme.muted)
             }
@@ -315,12 +408,12 @@ struct MobileProxySheet: View {
     private var interfaceSection: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 9) {
-                Picker("Mac 网卡", selection: $selectedInterfaceID) {
+                Picker("Mac 地址", selection: $selectedInterfaceID) {
                     if interfaces.isEmpty {
                         Text("未找到可接入的网卡").tag(String?.none)
                     }
                     ForEach(interfaces) { interface in
-                        Text("\(interface.name) · \(interface.address)/\(interface.prefixLength)")
+                        Text("\(interface.address)（\(interface.name)）")
                             .tag(Optional(interface.id))
                     }
                 }
@@ -332,7 +425,22 @@ struct MobileProxySheet: View {
                 .help("刷新网卡")
             }
 
-            if !useQRCode || mobileRunning {
+            if !mobileRunning {
+                Toggle("仅允许指定手机 IP", isOn: Binding(get: { pinPhone }, set: { enabled in
+                    pinPhone = enabled
+                    if !enabled, let selectedInterface { pairing.remember(nil, on: selectedInterface) }
+                }))
+                    .disabled(!editable)
+                    .help("可选。默认扫码自动识别手机，勾选后只有指定的手机地址可以配对。")
+            }
+            if pinPhone && !mobileRunning {
+                Text("请填写指定手机的 Wi-Fi IPv4 地址。本次只接受该地址。")
+                    .foregroundStyle(WorkspaceTheme.muted)
+            } else if !useQRCode && !mobileRunning {
+                Text("请填写手机 Wi-Fi 详情中的 IP 地址。开启手机代理后才会分配端口。")
+                    .foregroundStyle(WorkspaceTheme.muted)
+            }
+            if !useQRCode || mobileRunning || pinPhone {
                 HStack(spacing: 9) {
                     Text("手机 IPv4")
                     TextField("手机 IPv4", text: $clientAddress, prompt: Text("例如 192.168.1.25"))
@@ -356,9 +464,54 @@ struct MobileProxySheet: View {
         .background(WorkspaceTheme.sidebar, in: RoundedRectangle(cornerRadius: 9))
     }
 
+    private var usbControls: some View {
+        HStack(spacing: 10) {
+            if usb.needsRestore {
+                Button("恢复手机代理", action: usb.restore)
+            } else if usb.inProgress {
+                if usb.active { Label("USB 已连接", systemImage: "cable.connector") }
+                else { ProgressView().controlSize(.small) }
+            } else if !pairing.approved && store.mobileConfiguration?.setup?.android != false {
+                Button("USB 免安装") { confirmUSB = true }
+                    .disabled(selectedInterface == nil || store.isStopping || store.mobileState == .starting)
+                    .alert("为已授权的 Android 手机开启临时代理？", isPresented: $confirmUSB) {
+                        Button("取消", role: .cancel) {}
+                        Button("开启 USB 代理") {
+                            if let selectedInterface { usb.start(interface: selectedInterface, store: store) }
+                        }
+                    } message: {
+                        Text("仅连接一台已授权 USB 调试的手机。流迹将读取其 Wi-Fi 地址，通过 USB 临时运行转发程序并设置手机系统代理。流量经 Wi-Fi 发到这台 Mac。无需安装应用或启用 VPN。请先停止代理再拔线，停止时将恢复原设置。")
+                    }
+            }
+            if let message = usb.message {
+                Text(message).foregroundStyle(usb.needsRestore ? WorkspaceTheme.warning : WorkspaceTheme.muted)
+            } else if !pairing.approved && store.mobileConfiguration?.setup?.android != false {
+                Text("Android 已授权 USB 调试时可直接接入，需要 Wi-Fi 互通。")
+                    .foregroundStyle(WorkspaceTheme.muted)
+            }
+            Spacer(minLength: 0)
+        }
+        .font(.system(size: 12))
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var connectionStatus: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Label(store.mobileDiagnostics.message, systemImage: store.mobileDiagnostics.warning ? "exclamationmark.triangle" : "info.circle")
+                .foregroundStyle(store.mobileDiagnostics.warning ? WorkspaceTheme.warning : WorkspaceTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            if !store.recordingEnabled || store.source != .live {
+                Button("返回实时视图并继续录制", action: store.resumeMobileCapture).buttonStyle(.link)
+            }
+        }
+        .font(.system(size: 12))
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private func credentials(_ configuration: MobileProxyConfiguration, port: UInt16) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            copyable("代理地址", value: "\(configuration.listenAddress):\(port)")
+            copyable("代理服务器", value: configuration.listenAddress)
+            copyable("代理端口", value: String(port))
             copyable("用户名", value: configuration.username)
             copyable("本次密码", value: configuration.password)
         }
@@ -368,7 +521,7 @@ struct MobileProxySheet: View {
 
     private func copyable(_ title: String, value: String) -> some View {
         HStack(spacing: 10) {
-            Text(title).frame(width: 64, alignment: .leading)
+            Text(title).frame(width: 74, alignment: .leading)
             Text(value)
                 .font(.system(size: 12, weight: .medium, design: .monospaced))
                 .textSelection(.enabled)
@@ -391,7 +544,7 @@ struct MobileProxySheet: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("在手机上配置手动 HTTP 代理").font(.system(size: 13, weight: .semibold))
             Text("iPhone 上打开设置 → Wi-Fi → 当前网络详情 → 配置代理 → 手动。填写 Mac 地址和端口，再启用认证并输入本次用户名和密码。")
-            Text("Android 上编辑当前 Wi-Fi → 高级选项 → 代理 → 手动。填写地址和端口，并在支持代理认证的客户端中输入用户名和密码。")
+            Text("Android 仅填写服务器和端口可能无法通过代理认证。若客户端不能输入用户名和密码，请恢复原 Wi-Fi 代理设置，再用扫码接入。")
             Text(mobileRunning ? "调试自有 HTTPS 服务时，可切换到「扫码安装证书」。结束后请在手机上关闭代理。" :
                  "开启手机代理后，可扫码安装用于自有 HTTPS 服务的流迹证书。")
         }
@@ -404,18 +557,21 @@ struct MobileProxySheet: View {
         HStack(spacing: 9) {
             switch store.mobileState {
             case let .failed(message):
-                Label(message, systemImage: "exclamationmark.circle")
-                    .foregroundStyle(WorkspaceTheme.failure)
-                    .fixedSize(horizontal: false, vertical: true)
+                if pairing.session == nil {
+                    Label(message, systemImage: "exclamationmark.circle")
+                        .foregroundStyle(WorkspaceTheme.failure)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             case .starting:
                 ProgressView().controlSize(.small)
                 Text("正在开启")
             case .running:
                 Label("正在监听", systemImage: "circle.fill").foregroundStyle(WorkspaceTheme.good)
             case .stopped:
-                if case let .failed(message) = store.state {
-                    Label(message, systemImage: "exclamationmark.circle")
+                if case let .failed(message) = store.state, pairing.session == nil {
+                    Label(useQRCode ? "上次本机监听失败，确认接入时将重试。" : message, systemImage: "exclamationmark.circle")
                         .foregroundStyle(WorkspaceTheme.failure)
+                        .help(message)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -423,6 +579,11 @@ struct MobileProxySheet: View {
             Button(pairing.session != nil && !pairing.approved ? "取消" : "完成") { dismiss() }
                 .keyboardShortcut(.cancelAction)
             if mobileRunning {
+                if !showingCertificate && !usb.inProgress {
+                    Button(store.mobileConfiguration?.setup == nil ? "改用扫码接入…" : "重新扫码接入…") {
+                        confirmSwitch = true
+                    }.disabled(selectedInterface == nil)
+                }
                 Button("停止手机代理", action: store.stopMobile)
             } else if useQRCode {
                 if !pairing.approved, pairing.session?.clientAddress != nil {
@@ -433,12 +594,12 @@ struct MobileProxySheet: View {
                 } else if pairing.session == nil {
                     Button(pairing.error == nil ? "生成接入码" : "重新生成", action: generateCode)
                         .keyboardShortcut(.defaultAction)
-                        .disabled(!editable || selectedInterface == nil || pairing.preparing || store.isStopping)
+                        .disabled(!editable || !validScope || selectedInterface == nil || pairing.preparing || store.isStopping)
                 }
             } else if !store.isRunning {
-                Button("开启本机代理", action: store.start)
+                Button("开启本机代理", action: store.startForMobile)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(store.state == .starting)
+                    .disabled(store.state == .starting || store.isStopping || usb.inProgress)
             } else {
                 Button("开启手机代理", action: start)
                     .keyboardShortcut(.defaultAction)
@@ -449,19 +610,19 @@ struct MobileProxySheet: View {
     }
 
     private func generateCode() {
-        guard let selectedInterface, editable else { return }
+        guard let selectedInterface, editable, validScope else { return }
         network = .current(selectedInterface.name)
-        pairing.start(interface: selectedInterface, store: store)
+        pairing.start(interface: selectedInterface, store: store, restrictedTo: restrictedTo)
     }
 
     private func refreshInterfaces() {
         if !pairing.approved { pairing.stop() }
         interfaces = MobileProxyConfiguration.availableInterfaces()
-        let activeAddress = store.mobileConfiguration?.listenAddress
+        let activeAddress = store.labInterface?.address ?? store.mobileConfiguration?.listenAddress
         if let active = interfaces.first(where: { $0.address == activeAddress }) {
             selectedInterfaceID = active.id
         } else if selectedInterface == nil {
-            selectedInterfaceID = interfaces.first?.id
+            selectedInterfaceID = interfaces.first { pairing.restriction(on: $0) != nil }?.id ?? interfaces.first?.id
         }
         startError = nil
     }
@@ -469,7 +630,7 @@ struct MobileProxySheet: View {
     private func start() {
         guard let selectedInterface else { return }
         do {
-            let configuration = try MobileProxyConfiguration(interface: selectedInterface, clientAddress: clientAddress)
+            let configuration = try MobileProxyConfiguration(interface: selectedInterface, clientAddress: clientAddress, restrictedTo: restrictedTo)
             store.startMobile(configuration)
         } catch {
             startError = error.localizedDescription

@@ -133,7 +133,7 @@ private struct WorkspaceFindSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("在会话中查找").font(.title3.bold())
-            TextField("URL、请求或响应标头、正文预览", text: $search.query)
+            TextField("设备、URL、请求或响应标头、正文预览", text: $search.query)
                 .textFieldStyle(.roundedBorder).focused($focused)
                 .onSubmit { run() }
             if busy { ProgressView().controlSize(.small) }

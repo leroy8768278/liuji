@@ -9,6 +9,16 @@ enum CaptureDevice: String, Codable, Sendable {
     var title: String { self == .phone ? "手机" : "Mac" }
 }
 
+/// Snapshot the device at the time of capture, independent of the live access list.
+struct CapturePhoneDevice: Codable, Hashable, Identifiable, Sendable {
+    let id: String
+    let name: String
+    let address: String
+
+    var title: String { name.isEmpty ? address : name }
+    var detail: String { title == address ? address : "\(title) · \(address)" }
+}
+
 struct CaptureHeader: Codable, Sendable {
     let name: String
     let value: String
@@ -28,6 +38,7 @@ struct CaptureSession: Codable, Identifiable, Sendable {
     var elapsed: TimeInterval?
     var error: String?
     var isTunnel = false
+    var debuggingTLS: Bool?
     var finished = false
     var ruleNotes: [String] = []
     var requestHTTPVersion: String?
@@ -59,6 +70,10 @@ struct CaptureSession: Codable, Identifiable, Sendable {
     var requestPreviewHeaders: [CaptureHeader] { harRequestBody?.previewHeaders ?? requestHeaders }
     var responsePreviewHeaders: [CaptureHeader] { harResponseBody?.previewHeaders ?? responseHeaders }
     var device: CaptureDevice?
+    var phoneDevice: CapturePhoneDevice?
+
+    var isPhone: Bool { phoneDevice != nil || device == .phone }
+    var deviceDetail: String { phoneDevice?.detail ?? (device ?? .mac).title }
 
     private var components: URLComponents? { URLComponents(string: url) }
 

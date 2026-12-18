@@ -70,12 +70,16 @@ final class MobileAutoSetup: @unchecked Sendable {
     static func route(configuration: MobileProxyConfiguration, port: UInt16,
                       method: String, target: String, block: HTTPHeaderBlock, now: Date = Date()) -> Route {
         let authority = "\(configuration.listenAddress):\(port)"
-        guard let grant = configuration.setup, port > 0,
+        guard port > 0,
               block.values("host") == [authority], block.values("range").isEmpty,
               method == "GET" || method == "HEAD" else { return .notFound }
+        // Only strip an absolute URI prefix that matches this listener exactly.
+        let origin = "http://\(authority)"
+        let target = target.hasPrefix(origin + root) ? String(target.dropFirst(origin.count)) : target
         if target == root + "status" {
             return method == "HEAD" && configuration.authorizes(block.values("proxy-authorization")) ? .healthy : .notFound
         }
+        guard let grant = configuration.setup else { return .notFound }
         let path = root + grant.token + "/"
         guard now < grant.expires, target.hasPrefix(path) else { return .notFound }
         let name = String(target.dropFirst(path.count))

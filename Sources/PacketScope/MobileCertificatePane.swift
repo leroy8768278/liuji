@@ -60,9 +60,10 @@ struct MobileCertificatePane: View {
 
     private var serviceStatus: String {
         let settings = store.ownedHTTPS
-        if settings.routes.isEmpty { return "请添加自有服务的主机、端口和服务端身份文件。" }
+        let identities = settings.routes.filter { !$0.requiresMobileAuthority }
+        if identities.isEmpty { return "请添加自有服务的主机、端口和服务端身份文件。" }
         if !settings.enabled { return "HTTPS 调试已暂停，可在服务设置中恢复。" }
-        return "已配置 \(settings.routes.count) 个服务。更改将在手机下次连接时生效。"
+        return "已配置 \(identities.count) 个服务。更改将在手机下次连接时生效。"
     }
 
     private func code(_ download: MobileCertificateDownload, seconds: Int) -> some View {

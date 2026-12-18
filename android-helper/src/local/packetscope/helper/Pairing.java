@@ -23,6 +23,7 @@ import org.json.JSONObject;
 final class Pairing {
     private static final String PATH = "/.well-known/liuji-connect/";
     final Network wifi;
+    private final Endpoint target;
     final String host;
     final int port;
     final String username;
@@ -32,6 +33,7 @@ final class Pairing {
 
     private Pairing(Endpoint endpoint, Network wifi, JSONObject json) throws IOException, JSONException {
         this.wifi = wifi;
+        target = endpoint.withoutToken();
         host = endpoint.host;
         port = endpoint.port;
         username = json.getString("username");
@@ -59,13 +61,24 @@ final class Pairing {
     }
 
     static boolean matches(Network wifi, ConnectivityManager cm, Endpoint endpoint) {
-        LinkProperties properties = cm.getLinkProperties(wifi);
+        return matches(cm.getLinkProperties(wifi), endpoint);
+    }
+
+    private static boolean matches(LinkProperties properties, Endpoint endpoint) {
         if (properties != null) {
             for (LinkAddress address : properties.getLinkAddresses()) {
                 if (endpoint.reachableOn(address.getAddress().getAddress(), address.getPrefixLength())) return true;
             }
         }
         return false;
+    }
+
+    boolean onCurrentWifi(ConnectivityManager cm) {
+        return wifi.equals(currentWifi(cm)) && matches(wifi, cm, target);
+    }
+
+    boolean matchesPhone(LinkProperties properties) {
+        return target.phone == null || matches(properties, target);
     }
 
     private static HttpURLConnection direct(Network wifi, String host, int port, String suffix) throws IOException {

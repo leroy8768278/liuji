@@ -198,9 +198,9 @@ struct SessionInspector: View {
                 Divider().padding(.leading, 12)
                 InspectorValueRow(label: "客户端进程", value: session.clientProcess?.label ?? "未知")
             }
-            if let device = session.device {
+            if session.device != nil || session.phoneDevice != nil {
                 Divider().padding(.leading, 12)
-                InspectorValueRow(label: "接入来源", value: device.title)
+                InspectorValueRow(label: "接入来源", value: session.deviceDetail)
             }
             Divider().padding(.leading, 12)
             InspectorValueRow(label: "开始时间", value: session.startedAt.formatted(
@@ -253,8 +253,12 @@ struct SessionInspector: View {
     }
 
     private var tunnelNotice: some View {
-        InspectorNotice(symbol: "lock.shield", title: "HTTPS 隧道",
-                        detail: "此会话记录 CONNECT 连接。隧道内的 HTTPS 内容保持加密。", color: accent)
+        let debugging = session.debuggingTLS == true
+        return InspectorNotice(symbol: "lock.shield", title: debugging ? "HTTPS 调试连接" : "HTTPS 隧道",
+            detail: debugging
+                ? "此项为 CONNECT 建连记录。请选择同一设备下的 GET、POST 等请求查看正文。如未出现请求，请核对客户端证书信任和 HTTP/1.1 支持。"
+                : "此项只记录加密连接。调试授权测试接口时，在手机接入中选择「证书与 HTTPS」，添加域名后重新发起请求。旧连接无法补录正文。",
+            color: accent)
     }
 
     private var transport: String {

@@ -159,7 +159,14 @@ struct SessionTreeView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 0)
-                if session.device == .phone {
+                if let phone = session.phoneDevice {
+                    Text(phone.title)
+                        .font(.system(size: 10, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .foregroundStyle(WorkspaceTheme.accent)
+                        .frame(maxWidth: 78, alignment: .trailing)
+                } else if session.isPhone {
                     Image(systemName: "iphone").font(.system(size: 10)).foregroundStyle(WorkspaceTheme.muted)
                 }
                 Text(appearance.label)
@@ -175,9 +182,10 @@ struct SessionTreeView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(appearance.activity.map { "\(session.url) · \($0)" } ?? session.url)
+        .help((session.phoneDevice.map { "\($0.detail)\n" } ?? "") +
+              (appearance.activity.map { "\(session.url) · \($0)" } ?? session.url))
         .contextMenu { makeContextMenu(session) }
-        .accessibilityLabel("\(session.isTunnel ? title : session.method) \(session.url) \((session.device ?? .mac).title) \(highlight.map { $0.title + "高亮" } ?? "")")
+        .accessibilityLabel("\(session.isTunnel ? title : session.method) \(session.url) \(session.deviceDetail) \(highlight.map { $0.title + "高亮" } ?? "")")
         .accessibilityValue(appearance.activity.map { "\(appearance.label)，\($0)" } ?? appearance.label)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }

@@ -2,8 +2,8 @@ import Foundation
 import SwiftUI
 
 enum CaptureFilter: Hashable {
-    case all, http, tunnels, failures, mac, phone, host(String)
-    static let general: [Self] = [.all, .http, .tunnels, .mac, .phone, .failures]
+    case all, http, tunnels, failures, host(String)
+    static let general: [Self] = [.all, .http, .tunnels, .failures]
 
     var title: String {
         switch self {
@@ -11,8 +11,6 @@ enum CaptureFilter: Hashable {
         case .http: "HTTP 请求"
         case .tunnels: "HTTPS 隧道"
         case .failures: "失败会话"
-        case .mac: "Mac 会话"
-        case .phone: "手机会话"
         case let .host(host): host
         }
     }
@@ -23,8 +21,6 @@ enum CaptureFilter: Hashable {
         case .http: "arrow.left.arrow.right"
         case .tunnels: "lock"
         case .failures: "exclamationmark.circle"
-        case .mac: "laptopcomputer"
-        case .phone: "iphone"
         case .host: "globe"
         }
     }
@@ -35,8 +31,6 @@ enum CaptureFilter: Hashable {
         case .http: !session.isTunnel
         case .tunnels: session.isTunnel
         case .failures: session.error != nil || (session.statusCode ?? 0) >= 400
-        case .mac: session.device != .phone
-        case .phone: session.device == .phone
         case let .host(host): session.host == host
         }
     }
@@ -82,11 +76,23 @@ final class CaptureStore: ObservableObject {
     @Published private(set) var trafficOptions: ProxyTrafficOptions
     @Published private(set) var pendingBreakpoints: [UUID: CaptureSession] = [:]
     let mobilePairing = MobilePairingController()
+    let androidUSB = AndroidUSBController()
     @Published private(set) var mobileState: ProxyState = .stopped
     @Published private(set) var mobileConfiguration: MobileProxyConfiguration?
+    @Published private(set) var mobileDiagnostics = MobileProxyDiagnostics()
     @Published private(set) var mobileCertificateDownload: MobileCertificateDownload?
     @Published private(set) var usesMobileCertificate = false
-    private(set) var mobileAuthority: MobileCertificateAuthority?
+    @Published private(set) var mobileAuthority: MobileCertificateAuthority?
+    private static let labPortKey = "mobileLabPort"
+    @Published private(set) var labPort: UInt16 = {
+        let port = UserDefaults.standard.integer(forKey: CaptureStore.labPortKey)
+        return (1024...65535).contains(port) ? UInt16(port) : 8899
+    }()
+    @Published private(set) var labInterface: MobileProxyInterface?
+    @Published private(set) var labDevices: [CapturePhoneDevice] = []
+    @Published private(set) var labPending: [String] = []
+    @Published private(set) var labSeen: [String: Date] = [:]
+    private var labDeviceInterface: MobileProxyInterface?
     @Published private(set) var macRoute = MacProxyRoute.current()
     @Published private(set) var macServiceName: String?
     @Published private(set) var hasMacProxyBackup: Bool
@@ -106,6 +112,7 @@ final class CaptureStore: ObservableObject {
     private(set) var initialToolRule: ProxyRule?
 
     let ownedHTTPS = OwnedHTTPSSettings()
+    var labHTTPSSeed: (host: String, port: UInt16)?
     private(set) var httpsSeed: (host: String, port: UInt16)?
     @Published private(set) var collectClientProcess = UserDefaults.standard.bool(forKey: "collectClientProcess")
     func setClientProcessCollection(_ enabled: Bool) {
@@ -325,6 +332,107 @@ final class CaptureStore: ObservableObject {
 
     func terminate(_ id: UUID) { engine.terminate(sessionID: id) }
 
+    func addLabDevice(name: String, address: String, interface: MobileProxyInterface) throws {
+        guard labInterface == nil || labInterface == interface,
+              mobileConfiguration == nil, labDeviceInterface == nil || labDeviceInterface == interface else {
+            throw OwnedHTTPSError("已添加的设备属于其他网卡，请先移除原设备。")
+        }
+        let devices = try MobileLabAccess.registered(labDevices, name: name, address: address, on: interface)
+        let access = try MobileLabAccess(interface: interface, devices: devices)
+        labDeviceInterface = interface
+        labDevices = devices
+        labPending.removeAll { access.peers[$0] != nil }
+        if labInterface != nil { engine.updateLab(access) }
+    }
+
+    func removeLabDevice(id: String) {
+        guard let interface = labDeviceInterface else { return }
+        labDevices.removeAll { $0.id == id }
+        if labDevices.isEmpty { labDeviceInterface = nil }
+        labSeen[id] = nil
+        if labInterface != nil {
+            // Never keep an old grant if a replacement list cannot be built.
+            guard let access = try? MobileLabAccess(interface: interface, devices: labDevices) else {
+                stopMobile()
+                return
+            }
+            engine.updateLab(access)
+        }
+    }
+
+    func startLab(interface: MobileProxyInterface, port: UInt16) throws {
+        guard !isStopping, mobileState != .starting, mobileConfiguration == nil,
+              !androidUSB.inProgress, labInterface == nil else {
+            throw OwnedHTTPSError("请先停止正在使用的手机代理。")
+        }
+        guard port >= 1024 else { throw OwnedHTTPSError("固定端口须为 1024 至 65535。") }
+        guard labDeviceInterface == nil || labDeviceInterface == interface else {
+            throw OwnedHTTPSError("切换网卡前请移除已添加的设备。")
+        }
+        guard MobileProxyConfiguration.availableInterfaces().contains(interface) else {
+            throw OwnedHTTPSError("网卡地址已变化，请刷新。")
+        }
+        mobilePairing.stop()
+        let token = UUID()
+        mobileGeneration = token
+        labPort = port
+        labInterface = interface
+        mobileState = .starting
+        Task { [weak self] in
+            guard let self, self.mobileGeneration == token else { return }
+            do {
+                _ = try await self.readyListener(allowPortFallback: true)
+                guard self.mobileGeneration == token, !self.isStopping else { return }
+                self.resumeMobileCapture()
+                let access = try MobileLabAccess(interface: interface, devices: self.labDevices)
+                self.engine.startLab(access, port: port, onPeer: { [weak self] address, id in
+                    DispatchQueue.main.async {
+                        guard let self, self.mobileGeneration == token, self.labInterface == interface else { return }
+                        if let id {
+                            if self.labDevices.contains(where: { $0.id == id }) { self.labSeen[id] = Date() }
+                        } else if !self.labDevices.contains(where: { $0.address == address }) &&
+                                    !self.labPending.contains(address) {
+                            self.labPending = Array(([address] + self.labPending).prefix(12))
+                        }
+                    }
+                }, onState: { [weak self] state in
+                    DispatchQueue.main.async {
+                        guard let self, self.mobileGeneration == token else { return }
+                        self.mobileState = state
+                        switch state {
+                        case let .running(boundPort):
+                            UserDefaults.standard.set(Int(boundPort), forKey: Self.labPortKey)
+                        case .failed, .stopped: self.clearMobilePairing()
+                        default: break
+                        }
+                    }
+                })
+            } catch {
+                guard self.mobileGeneration == token else { return }
+                self.mobileState = .failed(error.localizedDescription)
+                self.clearMobilePairing()
+            }
+        }
+    }
+
+    func prepareLabCertificate() async throws {
+        guard labInterface != nil, case .running = mobileState else {
+            throw OwnedHTTPSError("请先开启多设备代理。")
+        }
+        if mobileAuthority != nil { return }
+        let token = mobileGeneration
+        let authority = try await Task.detached(priority: .userInitiated) {
+            try MobileCertificateAuthority.loadOrCreate()
+        }.value
+        try Task.checkCancellation()
+        guard mobileGeneration == token, labInterface != nil, case .running = mobileState else {
+            throw CancellationError()
+        }
+        let portal = try MobileLabPortal(authority: authority)
+        engine.updateLabPortal(portal)
+        mobileAuthority = authority
+    }
+
     func startMobile(_ configuration: MobileProxyConfiguration) {
         guard isRunning, mobileState != .starting else { return }
         if case .running = mobileState { return }
@@ -332,11 +440,23 @@ final class CaptureStore: ObservableObject {
         mobileGeneration = generation
         mobileConfiguration = configuration
         mobileState = .starting
-        engine.startMobile(configuration, port: 0) { [weak self] state in
+        mobileDiagnostics = MobileProxyDiagnostics()
+        engine.startMobile(configuration, port: 0, onDiagnostic: { [weak self] event in
+            DispatchQueue.main.async {
+                guard let self, self.mobileGeneration == generation, self.mobileConfiguration?.id == configuration.id else { return }
+                self.mobileDiagnostics.record(event)
+            }
+        }) { [weak self] state in
             DispatchQueue.main.async {
                 guard let self, self.mobileGeneration == generation else { return }
                 self.mobileState = state
                 switch state {
+                case .running:
+                    // QR settings are remembered when the invitation is created.
+                    // The IP inferred from a scan or USB applies only to that session.
+                    if configuration.setup == nil && !self.androidUSB.inProgress {
+                        self.mobilePairing.remember(configuration.restrictedTo, on: configuration.interface)
+                    }
                 case .failed, .stopped: self.clearMobilePairing()
                 default: break
                 }
@@ -352,7 +472,15 @@ final class CaptureStore: ObservableObject {
     }
 
     private func clearMobilePairing() {
+        labInterface = nil
+        labHTTPSSeed = nil
+        labDeviceInterface = nil
+        labDevices = []
+        labPending = []
+        labSeen = [:]
+        androidUSB.stop()
         mobilePairing.stop()
+        mobileDiagnostics = MobileProxyDiagnostics()
         mobileConfiguration = nil
         mobileCertificateDownload = nil
         mobileAuthority = nil
@@ -399,6 +527,14 @@ final class CaptureStore: ObservableObject {
     }
 
     func start() { start(allowPortFallback: false) }
+
+    func startForMobile() { start(allowPortFallback: true) }
+
+    func resumeMobileCapture() {
+        guard isRunning, !isStopping else { return }
+        showLive()
+        if !recordingEnabled { toggleRecording() }
+    }
 
     private func start(allowPortFallback: Bool) {
         guard !isRunning, !isStopping, state != .starting else { return }

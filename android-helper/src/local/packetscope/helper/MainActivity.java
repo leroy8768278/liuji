@@ -65,24 +65,52 @@ public final class MainActivity extends Activity {
         }
         Endpoint endpoint = Endpoint.parse(intent.getDataString());
         intent.setData(null);
-        int request = ++generation;
+        int proposal = ++generation;
         pairing = null;
         if (endpoint == null) { error("接入链接格式无效。"); return; }
         Network wifi = Pairing.currentWifi(connectivity);
-        if (wifi == null || !Pairing.matches(wifi, connectivity, endpoint)) {
+        if (wifi == null) {
             error("请连接 Mac 所在的 Wi-Fi。已有 VPN 时无法接入，流迹不会替换其他 VPN。");
             return;
         }
+        if (!Pairing.matches(wifi, connectivity, endpoint)) {
+            error(endpoint.phone == null ? "手机与 Mac 不在同一网段。请在 Mac 上指定手机的 Wi-Fi IPv4 地址。"
+                    : "接入地址无效或与本机 Wi-Fi 不符。请在 Mac 上核对手机当前的 Wi-Fi IPv4 地址。");
+            return;
+        }
+        if (endpoint.phone != null) {
+            // Only the user's confirmation may initiate a request outside the Wi-Fi subnet.
+            header("确认要连接的 Mac");
+            text("Mac  ·  " + endpoint.host + ":" + endpoint.port, 18, TEAL, true);
+            text("手机 Wi-Fi  ·  " + endpoint.phone, 17, INK, true);
+            text("此链接允许跨网段连接。请核对两端地址，仅在可信网络上确认。确认后助手会向这台 Mac 请求接入信息。", 16, MUTED, false);
+            button("确认连接此 Mac", true, v -> {
+                if (generation == proposal && !isFinishing()) fetch(endpoint, wifi);
+            });
+            button("取消", false, v -> cancel());
+            return;
+        }
+        fetch(endpoint, wifi);
+    }
+
+    private void fetch(Endpoint endpoint, Network wifi) {
+        int request = ++generation;
         header("正在读取接入信息");
         text(endpoint.host + ":" + endpoint.port, 18, TEAL, true);
         button("取消", false, v -> cancel());
         worker.execute(() -> {
             try {
+                if (!wifi.equals(Pairing.currentWifi(connectivity)) || !Pairing.matches(wifi, connectivity, endpoint)) {
+                    main.post(() -> {
+                        if (generation == request) error("Wi-Fi 地址已变化或其他 VPN 正在使用。");
+                    });
+                    return;
+                }
                 Pairing result = Pairing.fetch(endpoint, wifi);
                 main.post(() -> {
                     if (generation != request || isFinishing()) return;
                     pairing = result;
-                    present();
+                    if (valid()) present();
                 });
             } catch (Exception e) {
                 main.post(() -> {
@@ -134,7 +162,7 @@ public final class MainActivity extends Activity {
 
     private boolean valid() {
         if (pairing != null && SystemClock.elapsedRealtime() < pairing.expires
-                && pairing.wifi.equals(Pairing.currentWifi(connectivity))) return true;
+                && pairing.onCurrentWifi(connectivity)) return true;
         error("接入已过期、Wi-Fi 已变化或其他 VPN 正在使用。");
         return false;
     }

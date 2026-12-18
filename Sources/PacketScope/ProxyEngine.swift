@@ -14,11 +14,15 @@ final class ProxyEngine: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.packetscope.proxy", qos: .userInitiated)
     private var listener: NWListener?
     private var mobileListener: NWListener?
+    private var labAccess: MobileLabAccess?
+    private var labPortal: MobileLabPortal?
+    private var labReports: [String: Date] = [:]
     private var mobileCertificate: MobileCertificateDownload?
     private var mobileAuthority: MobileCertificateAuthority?
     private var clients: [UUID: ProxyConnection] = [:]
     private var onState: (@Sendable (ProxyState) -> Void)?
     private var onMobileState: (@Sendable (ProxyState) -> Void)?
+    private var mobileDiagnostics = MobileProxyDiagnostics()
     private var onCapture: (@Sendable (CaptureSession) -> Void)?
     private var rules = ProxyRuleSet()
     private var externalProxy: LoopbackHTTPProxy?
@@ -55,7 +59,7 @@ final class ProxyEngine: @unchecked Sendable {
         let failed: @Sendable (Error) -> Void = { [weak self] error in
             guard let self else { return }
             if allowPortFallback, port != 0, error as? NWError == .posix(.EADDRINUSE) {
-                // Only a new QR session can opt in. Keep the configured port for the next launch.
+                // Phone setup can opt in. Keep the configured port for the next launch.
                 self.listener?.cancel()
                 self.listener = nil
                 self.bindLocal(port: 0, allowPortFallback: false)
@@ -87,17 +91,35 @@ final class ProxyEngine: @unchecked Sendable {
         } catch { failed(error) }
     }
 
-    func startMobile(_ configuration: MobileProxyConfiguration, port: UInt16, onState: @escaping @Sendable (ProxyState) -> Void) {
+    func startMobile(_ configuration: MobileProxyConfiguration, port: UInt16,
+                     onDiagnostic: (@Sendable (MobileProxyEvent) -> Void)? = nil,
+                     onState: @escaping @Sendable (ProxyState) -> Void) {
+        startPhones(single: configuration, lab: nil, port: port, onDiagnostic: onDiagnostic,
+                    onPeer: nil, onState: onState)
+    }
+
+    func startLab(_ access: MobileLabAccess, port: UInt16,
+                  onPeer: @escaping @Sendable (String, String?) -> Void,
+                  onState: @escaping @Sendable (ProxyState) -> Void) {
+        guard port >= 1024 else { onState(.failed("固定端口必须在 1024 到 65535 之间。")); return }
+        startPhones(single: nil, lab: access, port: port, onDiagnostic: nil, onPeer: onPeer, onState: onState)
+    }
+
+    private func startPhones(single configuration: MobileProxyConfiguration?, lab: MobileLabAccess?,
+                             port: UInt16, onDiagnostic: (@Sendable (MobileProxyEvent) -> Void)?,
+                             onPeer: (@Sendable (String, String?) -> Void)?,
+                             onState: @escaping @Sendable (ProxyState) -> Void) {
         queue.async { [self] in
-            guard mobileListener == nil else { return }
+            guard mobileListener == nil else { onState(.failed("其他手机代理正在使用中。")); return }
             onState(.starting)
             guard let listener, case .ready = listener.state else {
                 onState(.failed("请先启动本地代理。"))
                 return
             }
-            guard configuration.isCurrentInterfaceAvailable(),
-                  let address = IPv4Address(configuration.listenAddress),
-                  let peerAddress = IPv4Address(configuration.clientAddress) else {
+            let singleIP = configuration.flatMap { IPv4Address($0.clientAddress) }
+            guard let interface = lab?.interface ?? configuration?.interface,
+                  MobileProxyConfiguration.availableInterfaces().contains(interface),
+                  let address = IPv4Address(interface.address), singleIP != nil || lab != nil else {
                 onState(.failed("选定的内网 IPv4 地址已不可用。"))
                 return
             }
@@ -105,7 +127,17 @@ final class ProxyEngine: @unchecked Sendable {
             do {
                 let mobile = try makeListener(host: .ipv4(address), port: port)
                 mobileListener = mobile
+                labAccess = lab
                 onMobileState = onState
+                mobileDiagnostics = MobileProxyDiagnostics()
+                // All callbacks run on the engine queue. Notify the UI only
+                // when the current listener's diagnosis actually changes.
+                let report: @Sendable (MobileProxyEvent) -> Void = { [weak self, weak mobile] event in
+                    guard let self, let mobile, self.mobileListener === mobile, let onDiagnostic else { return }
+                    let previous = self.mobileDiagnostics
+                    self.mobileDiagnostics.record(event)
+                    if self.mobileDiagnostics != previous { onDiagnostic(event) }
+                }
                 mobile.stateUpdateHandler = { [weak self, weak mobile] state in
                     guard let self, let mobile, self.mobileListener === mobile else { return }
                     switch state {
@@ -113,25 +145,71 @@ final class ProxyEngine: @unchecked Sendable {
                         onState(.running(mobile.port?.rawValue ?? port))
                     case let .failed(error), let .waiting(error):
                         self.shutdownMobile(notify: false)
-                        onState(.failed("无法监听移动设备代理。\(error.localizedDescription)"))
+                        if lab != nil, error == .posix(.EADDRINUSE) {
+                            onState(.failed("端口 \(port) 已被占用，请修改固定端口或关闭占用该端口的程序。"))
+                        } else {
+                            onState(.failed("无法监听移动设备代理。\(error.localizedDescription)"))
+                        }
                     default:
                         break
                     }
                 }
                 mobile.newConnectionHandler = { [weak self, weak mobile] connection in
-                    guard let self, let mobile, self.mobileListener === mobile,
-                          case let .hostPort(.ipv4(actualPeer), _) = connection.endpoint,
-                          actualPeer.rawValue == peerAddress.rawValue else {
+                    guard let self, let mobile, self.mobileListener === mobile else {
                         connection.cancel()
                         return
                     }
-                    self.accept(connection, port: mobile.port?.rawValue ?? port, mobile: configuration)
+                    guard case let .hostPort(.ipv4(actualPeer), _) = connection.endpoint else {
+                        connection.cancel()
+                        return
+                    }
+                    if let access = self.labAccess {
+                        let ip = actualPeer.rawValue.map { String($0) }.joined(separator: ".")
+                        let entry = access.peers[ip]
+                        let now = Date()
+                        if now.timeIntervalSince(self.labReports[ip] ?? .distantPast) >= 2,
+                           entry != nil || interface.pairingScope(for: ip, restrictedTo: ip) != nil {
+                            if self.labReports.count >= 128 { self.labReports.removeAll(keepingCapacity: true) }
+                            self.labReports[ip] = now
+                            onPeer?(ip, entry?.device.id)
+                        }
+                        guard let entry else { connection.cancel(); return }
+                        self.accept(connection, port: port, mobile: entry.configuration, labDevice: entry.device)
+                        return
+                    }
+                    guard let configuration, actualPeer.rawValue == singleIP?.rawValue else {
+                        report(.peerRejected)
+                        connection.cancel()
+                        return
+                    }
+                    report(.connected)
+                    self.accept(connection, port: mobile.port?.rawValue ?? port, mobile: configuration,
+                                onDiagnostic: report)
                 }
                 mobile.start(queue: queue)
             } catch {
                 shutdownMobile(notify: false)
                 onState(.failed("无法启动移动设备代理。\(error.localizedDescription)"))
             }
+        }
+    }
+
+    func updateLab(_ access: MobileLabAccess) {
+        queue.async { [self] in
+            guard labAccess?.interface == access.interface else { return }
+            labAccess = access
+            labReports.removeAll()
+            let revoked = clients.values.filter { client in
+                guard let device = client.labDevice else { return false }
+                return access.peers[device.address]?.device.id != device.id
+            }
+            revoked.forEach { $0.stop() }
+        }
+    }
+
+    func updateLabPortal(_ portal: MobileLabPortal) {
+        queue.async { [self] in
+            if labAccess != nil { labPortal = portal }
         }
     }
 
@@ -147,7 +225,13 @@ final class ProxyEngine: @unchecked Sendable {
 
     func useMobileAuthority(_ authority: MobileCertificateAuthority?) {
         queue.async { [self] in
-            if mobileListener != nil { mobileAuthority = authority }
+            guard mobileListener != nil else { return }
+            mobileAuthority = authority
+            if authority == nil {
+                let ids = Set(ownedHTTPS.filter(\.requiresMobileAuthority).map(\.id))
+                let affected = clients.values.filter { $0.isMobile && $0.ownedRouteID.map(ids.contains) == true }
+                affected.forEach { $0.terminate() }
+            }
         }
     }
 
@@ -204,6 +288,9 @@ final class ProxyEngine: @unchecked Sendable {
     private func shutdownMobile(notify: Bool = true) {
         mobileListener?.cancel()
         mobileListener = nil
+        labAccess = nil
+        labPortal = nil
+        labReports.removeAll()
         mobileCertificate = nil
         mobileAuthority = nil
         let active = clients.values.filter(\.isMobile)
@@ -219,7 +306,7 @@ final class ProxyEngine: @unchecked Sendable {
     }
 
     private func accept(_ connection: NWConnection, port: UInt16, mobile: MobileProxyConfiguration?,
-                        verified: VerifiedHTTPSOrigin? = nil) {
+                        labDevice: CapturePhoneDevice? = nil, verified: VerifiedHTTPSOrigin? = nil, onDiagnostic: (@Sendable (MobileProxyEvent) -> Void)? = nil) {
         guard clients.count < 128, let onCapture else {
             connection.cancel()
             verified?.connection.cancel()
@@ -228,13 +315,20 @@ final class ProxyEngine: @unchecked Sendable {
         let id = UUID()
         let client = ProxyConnection(
             id: id, client: connection, port: port, queue: queue, mobile: mobile,
-            verified: verified,
+            labDevice: labDevice, currentLabPortal: { [weak self] in self?.labPortal },
+            verified: verified, onDiagnostic: onDiagnostic,
             currentMobileCertificate: { [weak self] in self?.mobileCertificate },
             currentMobileAuthority: { [weak self] in mobile == nil ? nil : self?.mobileAuthority },
             currentExternalProxy: { [weak self] in self?.externalProxy },
-            routeForHTTPS: { [weak self] host, port in self?.ownedHTTPS.first { $0.host == host.lowercased() && $0.port == port } },
+            routeForHTTPS: { [weak self] host, port in
+                guard let self else { return nil }
+                return self.ownedHTTPS.first { route in
+                    route.host == host.lowercased() && route.port == port &&
+                        (!route.requiresMobileAuthority || (labDevice != nil && self.mobileAuthority != nil))
+                }
+            },
             onDecryptedClient: { [weak self] connection, origin in
-                self?.accept(connection, port: port, mobile: mobile, verified: origin)
+                self?.accept(connection, port: port, mobile: mobile, labDevice: labDevice, verified: origin)
             },
             hasConnectingUpstream: { [weak self] in self?.clients.values.contains(where: \.isConnectingUpstream) == true },
             currentRules: { [weak self] in self?.rules ?? ProxyRuleSet() },
@@ -688,6 +782,7 @@ private struct VerifiedHTTPSOrigin {
     let processLookup: ClientProcessLookup?
     let route: OwnedHTTPSRoute
     let connection: NWConnection
+    let handshakeFailed: () -> Void
 }
 
 private final class ProxyConnection {
@@ -702,6 +797,9 @@ private final class ProxyConnection {
     private let port: UInt16
     private let queue: DispatchQueue
     private let mobile: MobileProxyConfiguration?
+    let labDevice: CapturePhoneDevice?
+    private let currentLabPortal: () -> MobileLabPortal?
+    private let onDiagnostic: (@Sendable (MobileProxyEvent) -> Void)?
     private let currentMobileCertificate: () -> MobileCertificateDownload?
     private let currentMobileAuthority: () -> MobileCertificateAuthority?
     private let hasConnectingUpstream: () -> Bool
@@ -756,7 +854,10 @@ private final class ProxyConnection {
         port: UInt16,
         queue: DispatchQueue,
         mobile: MobileProxyConfiguration?,
+        labDevice: CapturePhoneDevice?,
+        currentLabPortal: @escaping () -> MobileLabPortal?,
         verified: VerifiedHTTPSOrigin?,
+        onDiagnostic: (@Sendable (MobileProxyEvent) -> Void)?,
         currentMobileCertificate: @escaping () -> MobileCertificateDownload?,
         currentMobileAuthority: @escaping () -> MobileCertificateAuthority?,
         currentExternalProxy: @escaping () -> LoopbackHTTPProxy?,
@@ -773,6 +874,9 @@ private final class ProxyConnection {
         self.port = port
         self.queue = queue
         self.mobile = mobile
+        self.labDevice = labDevice
+        self.currentLabPortal = currentLabPortal
+        self.onDiagnostic = onDiagnostic
         self.currentMobileCertificate = currentMobileCertificate
         self.currentMobileAuthority = currentMobileAuthority
         self.verified = verified
@@ -801,7 +905,8 @@ private final class ProxyConnection {
             case .ready:
                 self?.receiveRequestHead()
             case let .failed(error):
-                guard let self, !self.isRelayingTunnel else { return }
+                guard let self, !self.ending, !self.isRelayingTunnel else { return }
+                if self.session == nil { self.verified?.handshakeFailed() }
                 self.finish(error.localizedDescription)
             default:
                 break
@@ -899,7 +1004,10 @@ private final class ProxyConnection {
                 // The listener has already checked the peer IP. Look up the grant now,
                 // since a browser may open a connection before a QR code is refreshed.
                 let route: MobileCertificateDownload.Route
-                if target.contains(MobileAutoSetup.root) {
+                if labDevice != nil {
+                    route = MobileLabPortal.route(current: currentLabPortal(), host: mobile.listenAddress,
+                        port: port, method: method, target: target, hosts: block.values("host"))
+                } else if target.contains(MobileAutoSetup.root) {
                     guard case .complete = try block.bodyMode(response: false),
                           block.values("upgrade").isEmpty, remainder.isEmpty else { throw ProxyFailure.badRequest }
                     route = MobileAutoSetup.route(configuration: mobile, port: port, method: method,
@@ -916,9 +1024,10 @@ private final class ProxyConnection {
                     ], body: Data())
                     return
                 case .proxy:
-                    guard mobile.authorizes(block.values("proxy-authorization")) else {
-                        throw ProxyFailure.authenticationRequired
-                    }
+                    if labDevice != nil { break } // engine already matched the approved TCP peer
+                    let event = mobile.authenticationEvent(block.values("proxy-authorization"))
+                    onDiagnostic?(event)
+                    guard event == .authenticated else { throw ProxyFailure.authenticationRequired }
                 case .notFound:
                     respond(status: 404, reason: "Not Found", headers: [
                         CaptureHeader(name: "Content-Length", value: "0"),
@@ -931,7 +1040,8 @@ private final class ProxyConnection {
                           block.values("upgrade").isEmpty, remainder.isEmpty else { throw ProxyFailure.badRequest }
                     let headers = [
                         CaptureHeader(name: "Content-Type", value: file.contentType),
-                        CaptureHeader(name: "Content-Disposition", value: "attachment; filename=\"\(file.name)\""),
+                        CaptureHeader(name: "Content-Disposition", value: file.contentType.hasPrefix("text/html") ?
+                                      "inline" : "attachment; filename=\"\(file.name)\""),
                         CaptureHeader(name: "Content-Length", value: String(file.data.count)),
                         CaptureHeader(name: "Cache-Control", value: "no-store"),
                         CaptureHeader(name: "X-Content-Type-Options", value: "nosniff"),
@@ -966,9 +1076,14 @@ private final class ProxyConnection {
             )
             session?.ruleNotes = verified == nil ? notes : notes + ["自有服务 HTTPS · 已验证源站身份"]
             session?.device = mobile == nil ? .mac : .phone
+            if let mobile {
+                session?.phoneDevice = labDevice ?? CapturePhoneDevice(
+                    id: mobile.id.uuidString, name: mobile.clientAddress, address: mobile.clientAddress)
+            }
             session?.requestHTTPVersion = version
             requestBody = destination.body
             publish()
+            onDiagnostic?(.sessionPublished)
 
             switch decision {
             case let .blocked(message):
@@ -1100,7 +1215,7 @@ private final class ProxyConnection {
                 }
             case let .failed(error), let .waiting(error):
                 if !self.isRelayingTunnel {
-                    let detail = external != nil ? "无法连接所选本机 HTTP 上游。" : (route == nil ? "无法连接目标服务器。" : "无法验证或连接自有 HTTPS 源站，请核对域名、系统信任及叶证书。")
+                    let detail = external != nil ? "无法连接所选本机 HTTP 上游。" : (route == nil ? "无法连接目标服务器。" : "无法直连或验证 HTTPS 源站，请核对域名、网络及证书信任。")
                     self.fail(.upstream(detail + error.localizedDescription))
                 }
             default:
@@ -1118,14 +1233,14 @@ private final class ProxyConnection {
     }
 
     // CONNECT starts on plain TCP. Pass the encrypted bytes to a one-connection
-    // TLS listener only after the real origin has proved possession of this
-    // identity. The inner HTTP request reuses that same verified origin socket.
+    // TLS listener only after verification of the configured origin. The
+    // inner HTTP request reuses that same verified origin socket.
     private func prepareOwnedTLS(_ route: OwnedHTTPSRoute, origin: NWConnection, remainder: Data, clientEOF: Bool) {
         pendingOrigin = origin
         origin.stateUpdateHandler = nil
         do {
             let phoneIdentity = try currentMobileAuthority()?.identity(for: route)
-            let parameters = route.serverParameters(mobileIdentity: phoneIdentity)
+            let parameters = try route.serverParameters(mobileIdentity: phoneIdentity)
             parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
             let listener = try NWListener(using: parameters)
             localTLSListener = listener
@@ -1154,7 +1269,14 @@ private final class ProxyConnection {
                 self.pendingOrigin = nil
                 self.localTLSListener = nil
                 listener.cancel()
-                self.onDecryptedClient(accepted, VerifiedHTTPSOrigin(processLookup: self.processLookup, route: route, connection: origin))
+                self.session?.debuggingTLS = true
+                self.onDecryptedClient(accepted, VerifiedHTTPSOrigin(
+                    processLookup: self.processLookup, route: route, connection: origin,
+                    handshakeFailed: { [weak self] in
+                        guard let self, !self.closed else { return }
+                        self.session?.error = "客户端 TLS 握手未完成。请核对调试证书信任、应用测试包及 HTTP/1.1 支持。"
+                        self.publish()
+                    }))
                 self.session?.ruleNotes.append("自有服务 HTTPS · 已验证源站身份")
                 self.beginTunnel(relay, remainder: remainder, clientEOF: clientEOF)
             }
@@ -1544,7 +1666,7 @@ private final class ProxyConnection {
         upstream?.cancel()
         client.cancel()
         session?.elapsed = Date().timeIntervalSince(startedAt)
-        session?.error = error
+        if session?.error == nil { session?.error = error }
         session?.finished = true
         publish()
         onClose()

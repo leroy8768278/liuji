@@ -11,7 +11,8 @@ struct HTTPSContextActions: View {
         if let parts = URLComponents(string: url), parts.scheme?.lowercased() == "https",
            let host = parts.host, let port = UInt16(exactly: parts.port ?? 443) {
             if let route = settings.routes.first(where: { $0.host.caseInsensitiveCompare(host) == .orderedSame && $0.port == port }) {
-                Text(settings.enabled ? "HTTPS 调试已启用" : "HTTPS 调试已暂停")
+                Text(!settings.enabled ? "HTTPS 调试已暂停" :
+                     (route.requiresMobileAuthority ? "已添加手机 HTTPS 调试域名" : "HTTPS 调试已启用"))
                 if !settings.enabled {
                     Button("恢复 HTTPS 调试") { settings.setEnabled(true) }
                 }
@@ -38,7 +39,7 @@ struct OwnedHTTPSSettingsSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("自有服务 HTTPS 调试").font(.title2.bold())
-            Text("为主机和端口选择该服务实际使用的 PKCS#12 身份文件。流迹会验证源站证书，再显示新连接中的 HTTP/1.1 请求和响应。")
+            Text("多设备测试请在「手机接入 → 证书与 HTTPS」中配置域名，无需服务端私钥。下方表单用于需要原始 PKCS#12 身份的自有服务。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if !settings.routes.isEmpty {
                 Toggle("启用已配置的服务", isOn: Binding(get: { settings.enabled }, set: settings.setEnabled))
@@ -46,7 +47,8 @@ struct OwnedHTTPSSettingsSheet: View {
                     VStack(spacing: 6) {
                         ForEach(settings.routes, id: \.id) { route in
                             HStack {
-                                Text("\(route.host):\(route.port)").font(.body.monospaced()).textSelection(.enabled)
+                                Text("\(route.host):\(String(route.port))").font(.body.monospaced()).textSelection(.enabled)
+                                Text(route.requiresMobileAuthority ? "手机 CA" : "PKCS#12").foregroundStyle(.secondary)
                                 Spacer()
                                 Button("关闭") { settings.remove(id: route.id) }
                             }
@@ -79,6 +81,11 @@ struct OwnedHTTPSSettingsSheet: View {
                 Button("启用此服务") {
                     guard let file, let port = UInt16(portText) else { return }
                     do {
+                        if settings.routes.contains(where: {
+                            $0.requiresMobileAuthority && $0.host == OwnedHTTPSRoute.hostname(host) && $0.port == port
+                        }) {
+                            throw OwnedHTTPSError("请先移除同一主机和端口的手机 CA 配置。")
+                        }
                         try settings.add(host: host, port: port, file: file, password: password)
                         password = ""
                         self.file = nil

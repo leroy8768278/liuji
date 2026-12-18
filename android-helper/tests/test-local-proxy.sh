@@ -17,11 +17,15 @@ import javax.net.SocketFactory;
 
 public final class Network extends SocketFactory {
     private final int port;
-    public Network(int port) { this.port = port; }
+    private final boolean requireBind;
+    public Network(int port) { this(port, false); }
+    public Network(int port, boolean requireBind) { this.port = port; this.requireBind = requireBind; }
     public SocketFactory getSocketFactory() { return this; }
     public Socket createSocket() {
         return new Socket() {
             public void connect(SocketAddress remote, int timeout) throws IOException {
+                if (requireBind && (!isBound() || !getLocalAddress().getHostAddress().equals("127.0.0.1")))
+                    throw new AssertionError("source address not bound");
                 InetSocketAddress address = (InetSocketAddress) remote;
                 if (!address.getAddress().getHostAddress().equals("192.168.12.8") || address.getPort() != 55001)
                     throw new AssertionError("unexpected upstream");
@@ -102,5 +106,98 @@ final class RelayTest {
     }
 }
 JAVA
-javac -d "$work" "$work"/*.java src/local/packetscope/helper/LocalProxy.java
+cat > "$work/UsbTest.java" <<'JAVA'
+package local.packetscope.helper;
+import android.net.Network;
+import java.io.*;
+import java.net.*;
+import java.util.concurrent.*;
+import static local.packetscope.helper.RelayTest.*;
+import static java.nio.charset.StandardCharsets.US_ASCII;
+
+final class UsbTest {
+    static final String LINE = "192.168.12.8 55001 liuji " + PASS + " 192.168.17.10\n";
+    static final String HEAD = "HEAD /.well-known/liuji-connect/status HTTP/1.1\r\nHost: 192.168.12.8:55001\r\n"
+            + AUTH.substring(0, AUTH.length() - 2) + "Connection: close\r\n\r\n";
+
+    static UsbRelay read(String input) throws IOException {
+        return UsbRelay.read(new ByteArrayInputStream(input.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    }
+
+    static void exercise(String mode) throws Exception {
+        InetAddress loopback = InetAddress.getByName("127.0.0.1");
+        try (ServerSocket mac = new ServerSocket(0, 4, loopback);
+             PipedOutputStream control = new PipedOutputStream();
+             PipedInputStream input = new PipedInputStream(control)) {
+            mac.setSoTimeout(3000);
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            UsbRelay relay = read(LINE);
+            UsbRelay.BoundSockets factory = new UsbRelay.BoundSockets(loopback) {
+                @Override Socket open() { return new Network(mac.getLocalPort(), true).createSocket(); }
+            };
+            CompletableFuture<Void> task = CompletableFuture.runAsync(() -> {
+                try { relay.run(input, new PrintStream(output), factory); }
+                catch (IOException e) {
+                    if (!"abort".equals(mode)) throw new AssertionError(e);
+                } catch (InterruptedException e) { throw new AssertionError(e); }
+            });
+            try (Socket probe = mac.accept()) {
+                expect(probe, HEAD);
+                if (output.size() != 0) throw new AssertionError("premature READY");
+                if ("abort".equals(mode)) {
+                    control.close();
+                    task.get(1, TimeUnit.SECONDS);
+                    if (output.size() != 0 || probe.getInputStream().read() != -1)
+                        throw new AssertionError("probe still active");
+                    return;
+                }
+                if ("deny".equals(mode)) {
+                    write(probe, "HTTP/1.1 407 Denied\r\n\r\n");
+                    task.get(1, TimeUnit.SECONDS);
+                    if (output.size() != 0) throw new AssertionError("failed probe accepted");
+                    return;
+                }
+                write(probe, "HTTP/1.1 204 No Content\r\n\r\n");
+            }
+            for (int n = 0; n < 200 && !output.toString(US_ASCII).endsWith("\n"); n++) Thread.sleep(10);
+            String ready = output.toString(US_ASCII);
+            if (!ready.matches("READY [1-9][0-9]{0,4}\n")) throw new AssertionError("incorrect output");
+            int port = Integer.parseInt(ready.substring(6).trim());
+            try (Socket phone = new Socket(loopback, port)) {
+                write(phone, CONNECT + "\r\n");
+                try (Socket peer = mac.accept()) {
+                    expect(peer, CONNECT + AUTH);
+                    write(peer, "HTTP/1.1 200 OK\r\n\r\n");
+                    expect(phone, "HTTP/1.1 200 OK\r\n\r\n");
+                    if ("stop".equals(mode)) control.write("STOP\n".getBytes(US_ASCII));
+                    else control.close();
+                    control.flush();
+                    task.get(2, TimeUnit.SECONDS);
+                    if (!output.toString(US_ASCII).equals(ready) || phone.getInputStream().read() != -1
+                            || peer.getInputStream().read() != -1) throw new AssertionError("relay still active");
+                }
+            }
+            try (Socket fresh = new Socket(loopback, port)) { throw new AssertionError("listener still active"); }
+            catch (ConnectException expected) {}
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        read("192.168.123.123 65535 liuji " + PASS + " 192.168.234.234\n");
+        for (String bad : new String[]{"", LINE.strip(), LINE.replace("\n", "\r\n"), LINE.replace(" ", "  "),
+                LINE.replace("liuji", "other"), LINE.replace("55001", "055001"), LINE.replace("55001", "65536"),
+                LINE.replace(PASS, "a".repeat(23)), LINE.replace(PASS, "a".repeat(25)), LINE.replace(PASS, "é".repeat(24)),
+                LINE.replace("192.168.12.8", "example.invalid"), LINE.replace("192.168.17.10", "192.168.12.8"),
+                LINE.replace("192.168.17.10", "10.0.1.2"), LINE.replace("192.168.12.8", "127.0.0.1"),
+                LINE.replace("192.168.17.10", "192.168.17.010"), LINE.replace("\n", " extra\n")}) {
+            try { read(bad); throw new AssertionError("invalid input accepted"); }
+            catch (IOException expected) {}
+        }
+        for (String mode : new String[]{"stop", "eof", "abort", "deny"}) exercise(mode);
+        System.out.println("UsbRelay: strict input, bound probe and relay, auth, READY, STOP, EOF and denial passed");
+    }
+}
+JAVA
+javac -d "$work" "$work"/*.java src/local/packetscope/helper/{Endpoint,SessionProbe,LocalProxy,UsbRelay}.java
 java -cp "$work" local.packetscope.helper.RelayTest
+java -cp "$work" local.packetscope.helper.UsbTest

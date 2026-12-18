@@ -24,12 +24,13 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
+import javax.net.SocketFactory;
 
 /** Adds this pairing's proxy credentials only on the Wi-Fi socket to the approved Mac. */
 final class LocalProxy implements Closeable {
     private static final Pattern TOKEN = Pattern.compile("[!#$%&'*+.^_`|~A-Za-z0-9-]+");
     private static final int HEAD_LIMIT = 64 * 1024 - 128;
-    private final Network wifi;
+    private final SocketFactory outbound;
     private final String host;
     private final int port;
     private final byte[] authorization;
@@ -39,7 +40,11 @@ final class LocalProxy implements Closeable {
     private ServerSocket listener;
 
     LocalProxy(Network wifi, String host, int port, String username, String password) {
-        this.wifi = wifi;
+        this(wifi.getSocketFactory(), host, port, username, password);
+    }
+
+    LocalProxy(SocketFactory outbound, String host, int port, String username, String password) {
+        this.outbound = outbound;
         this.host = host;
         this.port = port;
         String basic = Base64.getEncoder().encodeToString(
@@ -90,7 +95,7 @@ final class LocalProxy implements Closeable {
             InputStream input = new BufferedInputStream(phone.getInputStream());
             byte[] head = readHead(input);
             // One request per Mac connection. Never resolve or connect to a request URI.
-            try (Socket mac = wifi.getSocketFactory().createSocket()) {
+            try (Socket mac = outbound.createSocket()) {
                 if (!track(mac)) return;
                 try {
                     mac.connect(target, 6000);

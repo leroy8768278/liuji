@@ -8,19 +8,42 @@ final class MobilePairingController: ObservableObject {
     @Published private(set) var session: MobilePairingSession?
     @Published private(set) var error: String?
     @Published private(set) var preparing = false
+    @Published private(set) var rejectedPeer = false
+    private(set) var requestedRestriction: String?
+    // Remember the selection while this app is running, never the invitation,
+    // password or approval. A different adapter, IP or mask must not inherit it.
+    private var lastRestriction: (interface: MobileProxyInterface, address: String)?
     private let listener = MobilePairingListener()
     private var timeout: Task<Void, Never>?
 
     var approved: Bool { session?.approvedID != nil }
 
-    func start(interface: MobileProxyInterface, store: CaptureStore) {
+    func remember(_ address: String?, on interface: MobileProxyInterface) {
+        guard let address, interface.validateClientAddress(address, restrictedTo: address) == nil else {
+            if lastRestriction?.interface == interface { lastRestriction = nil }
+            return
+        }
+        lastRestriction = (interface, address)
+    }
+
+    func restriction(on interface: MobileProxyInterface) -> String? {
+        lastRestriction?.interface == interface ? lastRestriction?.address : nil
+    }
+
+    func start(interface: MobileProxyInterface, store: CaptureStore, restrictedTo: String? = nil) {
         stop()
+        if let restrictedTo, let error = interface.validateClientAddress(restrictedTo, restrictedTo: restrictedTo) {
+            fail(error)
+            return
+        }
+        requestedRestriction = restrictedTo
         preparing = true
         do {
-            try listener.start(interface: interface, onReady: { [weak self] port in
+            try listener.start(interface: interface, restrictedTo: restrictedTo, onReady: { [weak self] port in
                 guard let self else { return }
                 do {
-                    self.session = try MobilePairingSession(interface: interface, port: port)
+                    self.session = try MobilePairingSession(interface: interface, port: port, restrictedTo: restrictedTo)
+                    self.remember(restrictedTo, on: interface)
                     self.preparing = false
                     self.timeout = Task { [weak self] in
                         do { try await Task.sleep(for: .seconds(MobilePairingSession.lifetime)) } catch { return }
@@ -29,6 +52,9 @@ final class MobilePairingController: ObservableObject {
                 } catch { self.fail(error.localizedDescription) }
             }, onFailure: { [weak self] message in
                 self?.fail(message)
+            }, onRejectedPeer: { [weak self] in
+                guard let self, self.session?.clientAddress == nil else { return }
+                if !self.rejectedPeer { self.rejectedPeer = true }
             }, handle: { [weak self, weak store] peer, port, head in
                 guard let self, let store, var session = self.session, session.url.port == Int(port) else {
                     return MobilePairingSession.rejected
@@ -41,7 +67,8 @@ final class MobilePairingController: ObservableObject {
                     self.timeout = nil
                     self.listener.finish()
                     self.session = nil
-                } else if session.clientAddress != self.session?.clientAddress {
+                } else if session.clientAddress != self.session?.clientAddress ||
+                            session.pageRequested != self.session?.pageRequested {
                     self.session = session
                 }
                 return response
@@ -77,6 +104,8 @@ final class MobilePairingController: ObservableObject {
         if session != nil || preparing { listener.stop() }
         session = nil
         error = nil
+        rejectedPeer = false
+        requestedRestriction = nil
         preparing = false
     }
 

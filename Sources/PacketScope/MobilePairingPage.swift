@@ -1,5 +1,40 @@
 /// Served only by the temporary pairing listener. The QR fragment never appears in a GET request.
 enum MobilePairingPage {
+    // Only canonical private IPv4 addresses can enter the Android intent.
+    // The Mac and the helper use their actual interface masks to check subnet boundaries.
+    static let setupScript = #"""
+    function privateBlock(ip) {
+      if (typeof ip !== 'string') return 0;
+      const octets = ip.split('.');
+      if (octets.length !== 4 || !octets.every(o => /^(0|[1-9]\d{0,2})$/.test(o) && Number(o) <= 255)) return 0;
+      const [a, b, c, d] = octets.map(Number);
+      const prefix = a === 10 ? 8 : a === 172 && b >= 16 && b <= 31 ? 12 : a === 192 && b === 168 ? 16 : 0;
+      if (!prefix) return 0;
+      const mask = (1 << (32 - prefix)) - 1;
+      const host = ((b << 16) | (c << 8) | d) & mask;
+      return host === 0 || host === mask ? 0 : prefix;
+    }
+
+    function validSetup(data) {
+      const block = privateBlock(data.host);
+      return block !== 0 && data.host === location.hostname &&
+        (data.pinnedClient === undefined ||
+          (data.pinnedClient !== data.host && privateBlock(data.pinnedClient) === block)) &&
+        Number.isInteger(data.port) && data.port > 0 && data.port <= 65535 &&
+        typeof data.username === 'string' && data.username.length > 0 &&
+        typeof data.passwordSuffix === 'string' && /^[a-z\d_-]{12}$/i.test(data.passwordSuffix) &&
+        typeof data.setupToken === 'string' && /^[a-f\d]{32}$/.test(data.setupToken) &&
+        typeof data.ssid === 'string' && typeof data.enterprise === 'boolean' &&
+        typeof data.hasAPK === 'boolean' && Number.isFinite(data.expires);
+    }
+
+    function androidIntent(data) {
+      const phone = data.pinnedClient === undefined ? '' : '/' + data.pinnedClient;
+      return 'intent://connect/' + data.host + '/' + data.port + '/' + data.setupToken + phone +
+        '#Intent;scheme=liuji;package=local.packetscope.helper;end';
+    }
+    """#
+
     static let html: String = #"""
     <!doctype html>
     <html lang="zh-CN">
@@ -105,17 +140,19 @@ enum MobilePairingPage {
             </details>
           </div>
           <div id="androidSetup" hidden>
-            <p>Android 10 及以上可通过流迹助手临时使用代理，保留原 Wi-Fi 设置。</p>
+            <p>请勿刷新。安装「流迹接入」后，返回此页点「打开流迹助手」。若无法唤起助手，请在 Mac 点「重新扫码接入」，用 Chrome 打开新码。</p>
+            <p id="confirmMac" hidden>本次允许跨网段连接。请先在助手中核对 Mac 和手机的 Wi-Fi 地址，点「确认连接此 Mac」。</p>
             <a id="helper" class="primary" rel="noreferrer">打开流迹助手</a>
             <div id="install" hidden>
               <a id="apk" rel="noreferrer">首次使用，下载「流迹接入」安装包</a>
-              <p>请先将安装包的 SHA-256 与 Mac 显示的值核对，一致后再安装。安装后返回此页，点「打开流迹助手」。</p>
+              <p>需要 Android 10 及以上。请先将安装包的 SHA-256 与 Mac 显示的值核对，一致后再安装。</p>
             </div>
             <p id="noAPK" hidden>请先安装可信来源的流迹助手，再回到本页打开。</p>
             <ol>
               <li>核对「流迹接入」和 Mac 上的六位数字，一致后确认接入。请按提示允许通知和系统 VPN 请求。</li>
               <li>调试结束后，在流迹助手或通知栏点「停止代理」。</li>
             </ol>
+            <p>已通过 USB 调试连接的 Android 手机，可在 Mac 的「手机接入」里选择「USB 免安装」，无需安装助手或启用 VPN。</p>
           </div>
         </div>
         <p id="expiry" role="status"></p>
@@ -140,10 +177,16 @@ enum MobilePairingPage {
       const deadline = Date.now() + 300000;
       let failures = 0;
 
-      function expired() {
+      function expired(title = '接入链接已失效', hint = '请检查 Wi-Fi 连接，在 Mac 上重新生成接入码。') {
         code.hidden = true;
-        byID('title').textContent = '接入链接已失效';
-        byID('hint').textContent = '请检查 Wi-Fi 连接，在 Mac 的「手机接入」中重新生成二维码并扫码。';
+        byID('title').textContent = title;
+        byID('hint').textContent = hint + '若 Mac 已确认接入，请点「重新扫码接入」。';
+      }
+
+      const scan = '请重新扫描 Mac 上的二维码，Android 用 Chrome 打开，iPhone 用 Safari 打开。';
+      if (!token) return expired('接入链接不完整', '刷新页面或复制地址栏链接会丢失接入码。' + scan);
+      if (typeof fetch !== 'function' || typeof AbortController !== 'function') {
+        return expired('当前浏览器不支持扫码接入', scan);
       }
 
       function field(label, value) {
@@ -162,7 +205,7 @@ enum MobilePairingPage {
           const selection = window.getSelection();
           selection.selectAllChildren(text);
           let copied = false;
-          try { copied = document.execCommand('copy'); } catch {}
+          try { copied = document.execCommand('copy'); } catch (error) {}
           if (copied) selection.removeAllRanges();
           byID('copyHint').textContent = copied ? label + '已复制' : '请长按选中的' + label + '并复制。';
         };
@@ -180,17 +223,7 @@ enum MobilePairingPage {
           : '在「设置 → Wi-Fi」中轻点当前网络旁的 ⓘ，选择「配置代理 → 手动」。填写服务器和端口，开启「认证」，输入用户名和密码后保存。';
       }
 
-      function validSetup(data) {
-        return typeof data.host === 'string' && data.host === location.hostname &&
-          data.host.split('.').length === 4 &&
-          data.host.split('.').every(octet => /^(0|[1-9]\d{0,2})$/.test(octet) && Number(octet) <= 255) &&
-          Number.isInteger(data.port) && data.port > 0 && data.port <= 65535 &&
-          typeof data.username === 'string' && data.username.length > 0 &&
-          typeof data.passwordSuffix === 'string' && /^[a-z\d_-]{12}$/i.test(data.passwordSuffix) &&
-          typeof data.setupToken === 'string' && /^[a-f\d]{32}$/.test(data.setupToken) &&
-          typeof data.ssid === 'string' && typeof data.enterprise === 'boolean' &&
-          typeof data.hasAPK === 'boolean' && Number.isFinite(data.expires);
-      }
+      \#(setupScript)
 
       function setupLinks(data) {
         const base = 'http://' + data.host + ':' + data.port + '/.well-known/liuji-connect/' + data.setupToken + '/';
@@ -206,8 +239,8 @@ enum MobilePairingPage {
           byID('surgeOptions').open = true;
         }
         byID('surge').href = 'surge:///install-config?url=' + encodeURIComponent(base + 'Liuji.conf');
-        byID('helper').href = 'intent://connect/' + data.host + '/' + data.port + '/' + data.setupToken +
-          '#Intent;scheme=liuji;package=local.packetscope.helper;end';
+        byID('confirmMac').hidden = data.pinnedClient === undefined;
+        byID('helper').href = androidIntent(data);
         if (data.hasAPK) {
           byID('apk').href = base + 'Liuji-Android.apk';
           byID('install').hidden = false;
@@ -225,7 +258,7 @@ enum MobilePairingPage {
             link.hidden = true;
           }
           byID('install').hidden = true;
-          byID('expiry').textContent = '自动配置入口已过期。如需再次配置，请在 Mac 上停止手机代理并重新扫码。';
+          byID('expiry').textContent = '自动配置入口已过期。请在 Mac 的「手机接入」中点「重新扫码接入」。';
         }
         byID('expiry').textContent = '自动配置仅可领取一次，有效至 ' + until.toLocaleTimeString('zh-CN') + '。';
         for (const link of links) link.addEventListener('click', checkExpiry);
@@ -251,7 +284,7 @@ enum MobilePairingPage {
 
       async function poll() {
         const left = deadline - Date.now();
-        if (!token || left <= 0) return expired();
+        if (left <= 0) return expired();
         const request = new AbortController();
         const timeout = setTimeout(() => request.abort(), Math.min(left, 5000));
         try {
@@ -275,7 +308,7 @@ enum MobilePairingPage {
             byID('hint').textContent = '核对码一致后，在 Mac 上确认接入。请保留此页面，代理信息会自动显示。';
           }
           failures = 0;
-        } catch {
+        } catch (error) {
           if (++failures >= 3) return expired();
         } finally {
           clearTimeout(timeout);

@@ -58,7 +58,7 @@ struct MobileSetupStatusView: View {
                     .foregroundStyle(WorkspaceTheme.muted)
             }
             if setup.android {
-                Text("请在手机打开「流迹接入」，核对上方数字后授权。结束时点通知中的「停止代理」。")
+                Text("请保留手机原配对页，在该页点「打开流迹助手」，核对数字后授权。若已刷新或关闭页面，请点「重新扫码接入」。")
                 if let hash = MobileAutoSetup.apkHash {
                     DisclosureGroup("核对助手安装包 SHA-256") {
                         Text(hash.prefix(32) + "\n" + hash.suffix(32))

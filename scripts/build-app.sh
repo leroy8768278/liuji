@@ -46,6 +46,7 @@ mkdir -p "$contents/MacOS" "$contents/Resources" "$iconset"
 helper="$project_dir/android-helper/build/Liuji-Android.apk"
 if [[ -f "$helper" ]]; then
     install -m 0644 "$helper" "$contents/Resources/Liuji-Android.apk"
+    install -m 0644 "$project_dir/scripts/android-usb-session.sh" "$contents/Resources/android-usb-session.sh"
 fi
 install -m 0644 "$project_dir/LICENSE" "$contents/Resources/LICENSE.txt"
 sed 's/](LICENSE)/](LICENSE.txt)/g' "$project_dir/README.md" > "$contents/Resources/使用说明.md"
@@ -90,9 +91,9 @@ cat > "$contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.6.0</string>
+    <string>0.7.0</string>
     <key>CFBundleVersion</key>
-    <string>8</string>
+    <string>12</string>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>

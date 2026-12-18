@@ -31,9 +31,10 @@ final class MobileAutoSetupTests: XCTestCase {
     }
 
     private func route(_ config: MobileProxyConfiguration, _ name: String, method: String = "GET",
-                       token: String? = nil, headers: [String] = [], now: Date? = nil) throws -> MobileAutoSetup.Route {
+                       token: String? = nil, headers: [String] = [], now: Date? = nil,
+                       origin: String = "") throws -> MobileAutoSetup.Route {
         let suffix = name == "status" ? name : (token ?? config.setup?.token ?? "") + "/" + name
-        let path = MobileAutoSetup.root + suffix
+        let path = origin + MobileAutoSetup.root + suffix
         let fields = ["\(method) \(path) HTTP/1.1", "Host: \(wifi.address):\(port)"] + headers
         let block = try HTTPHeaderBlock(Data(fields.joined(separator: "\r\n").utf8))
         return MobileAutoSetup.route(configuration: config, port: port, method: method, target: path,
@@ -77,6 +78,21 @@ final class MobileAutoSetupTests: XCTestCase {
         XCTAssertTrue(profile.contains("FINAL,DIRECT"))
         XCTAssertFalse(profile.contains("自测网络"))
         reject(try route(config, "Liuji.conf"))
+    }
+
+    func testAbsoluteTargetMustMatchLocalSetupEndpointAndCannotReplay() throws {
+        let config = try approve(android: true)
+        let origin = "http://\(wifi.address):\(port)"
+        for wrong in [origin + "0", origin + "@another.invalid", "https://\(wifi.address):\(port)",
+                      "http://\(phone):\(port)", origin + "/extra"] {
+            reject(try route(config, "android", origin: wrong))
+        }
+        reject(try route(config, "android", headers: ["Host: other"], origin: origin))
+        reject(try route(config, "android", token: "wrong", origin: origin))
+        guard case .download = try route(config, "android", origin: origin) else {
+            return XCTFail("expected approved local Android grant")
+        }
+        reject(try route(config, "android"))
     }
 
     func testAndroidRedemptionAndAuthenticatedHealthCheck() throws {

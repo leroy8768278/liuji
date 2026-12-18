@@ -63,7 +63,7 @@ struct SessionList: View {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(WorkspaceTheme.muted)
                 .accessibilityHidden(true)
-            TextField("搜索 URL、方法或状态码", text: $query)
+            TextField("设备、URL、方法、状态码", text: $query)
                 .textFieldStyle(.plain)
                 .accessibilityLabel("搜索会话")
             if !query.isEmpty {
@@ -124,7 +124,7 @@ struct SessionList: View {
                         .font(.system(size: 12, weight: selected ? .semibold : .medium))
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text((session.device == .phone ? "手机 · " : "") + (session.isTunnel ? session.url : session.host))
+                    Text((session.isPhone ? "\(session.phoneDevice?.title ?? "手机") · " : "") + (session.isTunnel ? session.url : session.host))
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(WorkspaceTheme.muted)
                         .lineLimit(1)
@@ -153,7 +153,7 @@ struct SessionList: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(session.url)
+        .help(session.phoneDevice.map { "\($0.detail)\n\(session.url)" } ?? session.url)
         .contextMenu { makeContextMenu(session) }
         .accessibilityAddTraits(selected ? .isSelected : [])
     }

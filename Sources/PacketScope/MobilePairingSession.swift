@@ -5,10 +5,13 @@ import Foundation
 struct MobilePairingSession {
     static let lifetime = 300
     private let interface: MobileProxyInterface
+    let restrictedTo: String?
     let url: URL
     let expiresAt: Date
     let code = String(format: "%06d", Int.random(in: 0...999_999))
+    private(set) var pageRequested = false
     private(set) var clientAddress: String?
+    private(set) var isCrossSubnet = false
     private(set) var android = false
     private(set) var approvedID: UUID?
     private(set) var consumed = false
@@ -16,7 +19,11 @@ struct MobilePairingSession {
     private let token = UUID().uuidString.lowercased()
     private let password: MobileProxyPassword
 
-    init(interface: MobileProxyInterface, port: UInt16, now: Date = Date()) throws {
+    init(interface: MobileProxyInterface, port: UInt16, now: Date = Date(), restrictedTo: String? = nil) throws {
+        if let restrictedTo, interface.validateClientAddress(restrictedTo, restrictedTo: restrictedTo) != nil {
+            throw URLError(.badURL)
+        }
+        self.restrictedTo = restrictedTo
         self.interface = interface
         authority = "\(interface.address):\(port)"
         expiresAt = now.addingTimeInterval(TimeInterval(Self.lifetime))
@@ -32,15 +39,18 @@ struct MobilePairingSession {
     mutating func approve(network: MobileWiFiOptions = .init(), now: Date = Date()) throws -> MobileProxyConfiguration {
         guard now < expiresAt, approvedID == nil, let clientAddress else { throw URLError(.cancelled) }
         let setup = try MobileAutoSetup(code: code, network: network, android: android, now: now)
+        // Approval pins this one session to the authenticated POST's socket IP.
+        let pin = isCrossSubnet ? clientAddress : restrictedTo
         let configuration = try MobileProxyConfiguration(interface: interface, clientAddress: clientAddress,
-                                                         pairingPassword: password, setup: setup)
+                                                         pairingPassword: password, setup: setup, restrictedTo: pin)
         approvedID = configuration.id
         return configuration
     }
 
     mutating func respond(peer: String, head: Data, active: MobileProxyConfiguration? = nil,
                           proxyPort: UInt16? = nil, now: Date = Date()) -> Data {
-        guard !consumed, now < expiresAt, interface.validateClientAddress(peer) == nil,
+        guard !consumed, now < expiresAt,
+              let scope = interface.pairingScope(for: peer, restrictedTo: restrictedTo),
               clientAddress == nil || clientAddress == peer,
               let block = try? HTTPHeaderBlock(head),
               block.values("host") == [authority],
@@ -48,15 +58,21 @@ struct MobilePairingSession {
               block.values("content-length").isEmpty || block.values("content-length") == ["0"] else {
             return Self.rejected
         }
-        if block.startLine == "GET /pair HTTP/1.1" {
+        // Some clients send absolute-form requests while a Wi-Fi proxy is set.
+        // Match the exact local target without normalizing paths or forwarding.
+        let parts = block.startLine.split(separator: " ", omittingEmptySubsequences: false)
+        let origins = block.values("origin")
+        guard parts.count == 3, parts[2] == "HTTP/1.1",
+              parts[1] == "/pair" || parts[1] == "http://\(authority)/pair",
+              origins.isEmpty || origins == ["http://\(authority)"] else { return Self.rejected }
+        if parts[0] == "GET" {
+            pageRequested = true
             return Self.page
         }
-        let origins = block.values("origin")
-        guard block.startLine == "POST /pair HTTP/1.1",
-              origins.isEmpty || origins == ["http://\(authority)"],
-              block.values("x-liuji-token") == [token] else { return Self.rejected }
+        guard parts[0] == "POST", block.values("x-liuji-token") == [token] else { return Self.rejected }
 
         if clientAddress == nil {
+            isCrossSubnet = scope == .routed
             android = block.values("x-liuji-platform") == ["android"]
             clientAddress = peer
         }
@@ -65,6 +81,7 @@ struct MobilePairingSession {
         }
         consumed = true
         var fields = active.setup?.browserFields ?? [:]
+        if let pin = active.restrictedTo { fields["pinnedClient"] = pin }
         fields["host"] = active.listenAddress
         fields["port"] = Int(proxyPort)
         fields["username"] = active.username

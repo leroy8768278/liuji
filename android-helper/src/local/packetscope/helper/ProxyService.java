@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.net.ConnectivityManager;
+import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
@@ -86,7 +87,7 @@ public final class ProxyService extends VpnService {
                 if (pairing.expires <= SystemClock.elapsedRealtime() || !canStart(pairing)) {
                     end("请检查 Wi-Fi、通知权限和其他 VPN，再重新扫码。");
                 } else {
-                    watchWifi(pairing.wifi);
+                    watchWifi(pairing);
                     worker.execute(() -> {
                         if (!healthy(pairing)) main.post(() -> end("Mac 代理不可用，请重新扫码。"));
                         else main.post(() -> connect(pairing));
@@ -102,14 +103,20 @@ public final class ProxyService extends VpnService {
     }
 
     private boolean canStart(Pairing p) {
-        return p.wifi.equals(Pairing.currentWifi(connectivity)) && notificationsEnabled(this)
+        return p.onCurrentWifi(connectivity) && notificationsEnabled(this)
                 && VpnService.prepare(this) == null;
     }
 
-    private void watchWifi(Network wifi) {
+    private void watchWifi(Pairing pairing) {
         networkCallback = new ConnectivityManager.NetworkCallback() {
             @Override public void onLost(Network network) {
-                if (network.equals(wifi)) end("原 Wi-Fi 已断开，代理已停止。");
+                if (network.equals(pairing.wifi)) end("原 Wi-Fi 已断开，代理已停止。");
+            }
+
+            @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
+                if (network.equals(pairing.wifi) && !pairing.matchesPhone(properties)) {
+                    end("手机 Wi-Fi 地址已变化，代理已停止。");
+                }
             }
         };
         connectivity.registerNetworkCallback(new NetworkRequest.Builder()

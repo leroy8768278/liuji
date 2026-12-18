@@ -14,8 +14,11 @@ struct OwnedHTTPSRoute: Identifiable, @unchecked Sendable {
     let id = UUID()
     let host: String
     let port: UInt16
-    let identity: sec_identity_t
-    let certificate: Data
+    /// Imported identities are also pinned to the origin's exact leaf. Mobile
+    /// CA rules have no imported identity and must never apply to Mac clients.
+    let identity: sec_identity_t?
+    private let certificate: Data?
+    var requiresMobileAuthority: Bool { identity == nil }
 
     static func hostname(_ input: String) -> String? {
         let host = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -26,6 +29,16 @@ struct OwnedHTTPSRoute: Identifiable, @unchecked Sendable {
                 label.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" }
         }) else { return nil }
         return host
+    }
+
+    init(host: String, port: UInt16) throws {
+        guard let host = Self.hostname(host), port > 0 else {
+            throw OwnedHTTPSError("请输入单个测试域名和有效端口，不支持通配符。")
+        }
+        self.host = host
+        self.port = port
+        identity = nil
+        certificate = nil
     }
 
     init(host: String, port: UInt16, file: URL, password: String) throws {
@@ -75,9 +88,12 @@ struct OwnedHTTPSRoute: Identifiable, @unchecked Sendable {
         certificate = SecCertificateCopyData(leaf) as Data
     }
 
-    func serverParameters(mobileIdentity: sec_identity_t? = nil) -> NWParameters {
+    func serverParameters(mobileIdentity: sec_identity_t? = nil) throws -> NWParameters {
+        guard let localIdentity = mobileIdentity ?? identity else {
+            throw OwnedHTTPSError("手机 HTTPS 调试未启用。")
+        }
         let tls = NWProtocolTLS.Options()
-        sec_protocol_options_set_local_identity(tls.securityProtocolOptions, mobileIdentity ?? identity)
+        sec_protocol_options_set_local_identity(tls.securityProtocolOptions, localIdentity)
         sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
         return NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
     }
@@ -87,22 +103,28 @@ struct OwnedHTTPSRoute: Identifiable, @unchecked Sendable {
         sec_protocol_options_add_tls_application_protocol(options.securityProtocolOptions, "http/1.1")
         sec_protocol_options_set_tls_server_name(options.securityProtocolOptions, host)
         sec_protocol_options_set_tls_resumption_enabled(options.securityProtocolOptions, false)
-        sec_protocol_options_set_verify_block(options.securityProtocolOptions, { [host, certificate] _, securityTrust, complete in
+        sec_protocol_options_set_verify_block(options.securityProtocolOptions, { _, securityTrust, complete in
             let trust = sec_trust_copy_ref(securityTrust).takeRetainedValue()
-            let policy = SecPolicyCreateSSL(true, host as CFString)
-            var original: CFArray?
-            guard SecTrustCopyPolicies(trust, &original) == errSecSuccess, let policies = original as? [SecPolicy],
-                  SecTrustSetPolicies(trust, (policies + [policy]) as CFArray) == errSecSuccess,
-                  SecTrustEvaluateWithError(trust, nil),
-                  let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], let actual = chain.first else {
-                complete(false)
-                return
-            }
-            complete(SecCertificateCopyData(actual) as Data == certificate)
+            complete(self.validatesOrigin(trust))
         }, .global(qos: .userInitiated))
         let parameters = NWParameters(tls: options, tcp: NWProtocolTCP.Options())
         parameters.preferNoProxies = true
         return parameters
+    }
+
+    func validatesOrigin(_ trust: SecTrust) -> Bool {
+        // Keep Network.framework's original policies as well as requiring
+        // a trusted server chain for this exact, explicitly configured host.
+        let policy = SecPolicyCreateSSL(true, host as CFString)
+        var original: CFArray?
+        guard SecTrustCopyPolicies(trust, &original) == errSecSuccess, let policies = original as? [SecPolicy],
+              SecTrustSetPolicies(trust, (policies + [policy]) as CFArray) == errSecSuccess,
+              SecTrustEvaluateWithError(trust, nil),
+              let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], let actual = chain.first else {
+            return false
+        }
+        guard let certificate else { return requiresMobileAuthority }
+        return SecCertificateCopyData(actual) as Data == certificate
     }
 }
 
@@ -122,7 +144,14 @@ final class OwnedHTTPSSettings: ObservableObject {
     }
 
     func add(host: String, port: UInt16, file: URL, password: String) throws {
-        let route = try OwnedHTTPSRoute(host: host, port: port, file: file, password: password)
+        try replace(OwnedHTTPSRoute(host: host, port: port, file: file, password: password))
+    }
+
+    func add(host: String, port: UInt16) throws {
+        try replace(OwnedHTTPSRoute(host: host, port: port))
+    }
+
+    private func replace(_ route: OwnedHTTPSRoute) {
         routes.removeAll { $0.host == route.host && $0.port == route.port }
         routes.append(route)
         setEnabled(true)

@@ -4,7 +4,7 @@ import SwiftUI
 
 enum SessionMenuAction {
     case copyURL, copyCommand, copyResponse, saveResponse, export, find, validate, viewerMappings
-    case inspect(SessionInspectorSelection), reveal, filterToHost, hideHost, terminate, clear, clearOthers
+    case inspect(SessionInspectorSelection), reveal, filterToHost, filterToDevice, hideHost, terminate, clear, clearOthers
     case rule(ProxyToolKind), sort(SessionOrdering)
 }
 
@@ -76,6 +76,9 @@ struct SessionContextMenu: View {
             }
         }
         Button("只看此主机") { perform(.filterToHost) }
+        if session.phoneDevice != nil {
+            Button("只看此设备") { perform(.filterToDevice) }
+        }
         Button("隐藏此主机") { perform(.hideHost) }
         Divider()
         HostActionsMenu(store: store, host: session.host, location: RecordingLocation(session: session))
@@ -123,6 +126,14 @@ struct LocationDebugActions: View {
     let allPaths: Bool
 
     var body: some View {
+        if store.labInterface != nil, case .running = store.mobileState,
+           let parts = URLComponents(string: url), parts.scheme?.lowercased() == "https",
+           let host = parts.host, let port = UInt16(exactly: parts.port ?? 443) {
+            Button("配置此域名的手机 HTTPS 调试…") {
+                store.labHTTPSSeed = (host, port)
+                store.presentedProxySettings = .mobile
+            }
+        }
         HTTPSContextActions(url: url, settings: store.ownedHTTPS) { store.openHTTPS(for: url) }
         if let location = BreakpointLocation(url: url, includeAllPaths: allPaths) {
             let exists = store.trafficOptions.breakpointLocations?.contains { $0.sameLocation(as: location) } == true

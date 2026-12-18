@@ -5,6 +5,7 @@ struct WorkspaceView: View {
     @EnvironmentObject private var viewPreferences: ViewPreferences
     @ObservedObject var store: CaptureStore
     @State private var filter: CaptureFilter = .all
+    @State private var deviceFilter: CaptureDeviceFilter = .all
     @State private var query = ""
     @State private var selectedID: UUID?
     @State private var revealTreeID: UUID?
@@ -21,9 +22,11 @@ struct WorkspaceView: View {
     private var visibleSessions: [CaptureSession] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let matches = store.sessions.reversed().filter { session in
+            deviceFilter.includes(session) &&
             (presentation != .sequence || !focusedOnly || store.hostLists.isFocused(session.host)) &&
             !hiddenHosts.contains(session.host) && filter.includes(session) && (term.isEmpty || session.url.localizedStandardContains(term) ||
-                session.method.localizedStandardContains(term) || session.statusCode.map(String.init) == term)
+                session.method.localizedStandardContains(term) || session.statusCode.map(String.init) == term ||
+                session.phoneDevice?.detail.localizedStandardContains(term) == true)
         }
         switch ordering {
         case .newest: return matches
@@ -71,17 +74,20 @@ struct WorkspaceView: View {
         .onChange(of: store.source) {
             query = ""
             filter = .all
+            deviceFilter = .all
             hiddenHosts = []
         }
         .onChange(of: store.activeSessionNumber) {
             query = ""
             filter = .all
+            deviceFilter = .all
             hiddenHosts = []
         }
         .modifier(SessionFileFlow(store: store))
         .modifier(WorkspaceFindFlow(store: store, search: store.sessionSearch, selectedID: $selectedID, single: $searchSession) { id in
             if let target = store.sessions.first(where: { $0.id == id }) {
                 hiddenHosts.remove(target.host)
+                if !deviceFilter.includes(target) { deviceFilter = .all }
                 if !store.hostLists.isFocused(target.host) { focusedOnly = false }
             }
             filter = .all
@@ -132,8 +138,16 @@ struct WorkspaceView: View {
         .background(WorkspaceTheme.canvas)
     }
 
+    private var deviceMenu: some View {
+        CaptureDeviceMenu(selection: $deviceFilter, index: CaptureDeviceIndex(
+            sessions: store.sessions, allowed: store.source == .live ? store.labDevices : []
+        ))
+    }
+
     private func navigator(_ sessions: [CaptureSession]) -> some View {
         VStack(spacing: 0) {
+            deviceMenu
+            rule
             HStack {
                 Text("会话结构").font(.system(size: 12, weight: .semibold))
                 Text(sessions.count.formatted()).font(.system(size: 10, design: .monospaced)).foregroundStyle(WorkspaceTheme.muted)
@@ -164,7 +178,7 @@ struct WorkspaceView: View {
             rule
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass").foregroundStyle(WorkspaceTheme.muted)
-                TextField("筛选 URL、方法或状态码", text: $query).textFieldStyle(.plain).accessibilityLabel("搜索会话")
+                TextField("筛选设备、URL、方法或状态码", text: $query).textFieldStyle(.plain).accessibilityLabel("搜索会话")
                 if !query.isEmpty {
                     Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.plain).accessibilityLabel("清除搜索")
@@ -231,6 +245,11 @@ struct WorkspaceView: View {
                 selectedID = session.id
                 query = ""
                 filter = .host(session.host)
+            case .filterToDevice:
+                if let phone = session.phoneDevice {
+                    selectedID = session.id
+                    deviceFilter = .phone(phone.id)
+                }
             case .hideHost:
                 hiddenHosts.insert(session.host)
                 if filter == .host(session.host) { filter = .all }
@@ -322,9 +341,11 @@ struct WorkspaceView: View {
     }
 
     private var sidebar: some View {
-        let sessions = store.sessions
+        let sessions = store.sessions.filter(deviceFilter.includes)
         let hosts = Dictionary(grouping: sessions.filter { !hiddenHosts.contains($0.host) }, by: \.host)
         return VStack(alignment: .leading, spacing: 0) {
+            deviceMenu
+            rule
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
                     sidebarHeading("会话")
@@ -354,7 +375,7 @@ struct WorkspaceView: View {
                     }
                 }
                 .padding(.horizontal, 12)
-                .padding(.top, 22)
+                .padding(.top, 14)
             }
             rule.padding(.horizontal, 20)
             sourceButton.padding(8)
@@ -427,7 +448,16 @@ struct WorkspaceView: View {
                 }
                 .buttonStyle(.link)
             }
-            if case .running = store.mobileState { Text("手机接入已开启") }
+            if case .running = store.mobileState {
+                if store.labInterface != nil {
+                    Button(store.labPending.isEmpty ? "手机代理 · 已允许 \(store.labDevices.count) 台" :
+                            "手机代理 · 待确认 \(store.labPending.count) 台") {
+                        store.presentedProxySettings = .mobile
+                    }
+                    .buttonStyle(.link)
+                    .foregroundStyle(store.labPending.isEmpty ? WorkspaceTheme.accent : WorkspaceTheme.warning)
+                } else { Text("手机接入已开启") }
+            }
             if let message = store.outputError {
                 Label("写入失败", systemImage: "exclamationmark.circle").help(message)
             }

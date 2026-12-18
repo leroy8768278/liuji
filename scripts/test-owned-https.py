@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Mac and paired-phone TLS on loopback. All signing and trust are confined to the fixture."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import http.server
@@ -47,9 +48,22 @@ def build_probe():
             text = source.read_text()
             for old, new in [
                 ("listenAddress = interface.address", 'listenAddress = "127.0.0.1"'),
-                ("self.clientAddress = client.description", 'self.clientAddress = "127.0.0.1"'),
-                ("let client = try interface.validatedClient(clientAddress)", "_ = try interface.validatedClient(clientAddress)"),
-                ("Self.availableInterfaces().contains(interface)", 'interface.name == "fixture"'),
+                ("self.clientAddress = client.address.description", 'self.clientAddress = "127.0.0.1"'),
+                ("let client = try interface.validatedClient(clientAddress, restrictedTo: restrictedTo)",
+                 "_ = try interface.validatedClient(clientAddress, restrictedTo: restrictedTo)"),
+            ]:
+                assert text.count(old) == 1, old
+                text = text.replace(old, new)
+        elif source.name == "ProxyEngine.swift":
+            # Darwin has a single 127.0.0.1 address. In this isolated build only,
+            # simulate independent private peers by the source port's last digit.
+            text = source.read_text()
+            for old, new in [
+                ("MobileProxyConfiguration.availableInterfaces().contains(interface)", 'interface.name == "fixture"'),
+                ("let address = IPv4Address(interface.address)", 'let address = IPv4Address("127.0.0.1")'),
+                (".hostPort(.ipv4(actualPeer), _)", ".hostPort(.ipv4(actualPeer), fixturePort)"),
+                ('let ip = actualPeer.rawValue.map { String($0) }.joined(separator: ".")',
+                 'let ip = "192.168.55." + String(20 + fixturePort.rawValue % 10)'),
             ]:
                 assert text.count(old) == 1, old
                 text = text.replace(old, new)
@@ -68,8 +82,7 @@ def build_probe():
             }
             """)
         else:
-            files.append(str(source))
-            continue
+            text = source.read_text()
         Path(source.name).write_text(text)
         files.append(source.name)
     env = os.environ.copy()
@@ -90,6 +103,15 @@ class Origin(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", "12")
         self.end_headers()
         self.wfile.write(b"owned-origin")
+
+    def do_POST(self):
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        result = data.replace(b'"in"', b'"out"')
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(result)))
+        self.end_headers()
+        self.wfile.write(result)
 
     def log_message(self, *_):
         pass
@@ -250,6 +272,97 @@ def check_mobile(origin):
                 app.terminate()
 
 
+def lab_socket(port, device):
+    # Reserve a source port indicating the fixture device (see build_probe).
+    for candidate in range(21000 + device, 49000, 10):
+        sock = socket.socket()
+        sock.settimeout(6)
+        try:
+            sock.bind(("127.0.0.1", candidate))
+        except OSError:
+            sock.close()
+            continue
+        sock.connect(("127.0.0.1", port))
+        return sock
+    raise AssertionError("No free source ports for simulated device")
+
+
+def check_lab(origin):
+    with socket.socket() as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        port = reserve.getsockname()[1]
+    args = ["./fixture", str(origin.server_port), "localhost", str(port), "--test-anchor", "--lab"]
+    # No origin p12 is supplied to the group fixture.
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as app:
+        try:
+            actual, fingerprint = fixture_reply(app, "LAB")
+            assert int(actual) == port
+
+            def local_file(index, target):
+                with lab_socket(port, index) as sock:
+                    sock.sendall(f"GET /ca{target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+                    response = http.client.HTTPResponse(sock)
+                    response.begin()
+                    assert response.status == 200
+                    return response.read()
+
+            def denied(index):
+                try:
+                    local_file(index, "")
+                except (ConnectionResetError, http.client.RemoteDisconnected, BrokenPipeError):
+                    return
+                raise AssertionError("Unapproved device reached portal")
+
+            denied(8)
+            assert b"/ca/android" in local_file(1, "")
+            root = local_file(1, "/android")
+            assert hashlib.sha256(root).hexdigest() == fingerprint.replace(":", "").lower()
+            assert plistlib.loads(local_file(0, "/ios"))["PayloadContent"][0]["PayloadContent"] == root
+            assert ssl.PEM_cert_to_DER_cert(local_file(2, "/harmony").decode()) == root
+            print("PASS fixed port, admission and three public CA formats", flush=True)
+
+            def post(index, anchor=root):
+                authority = f"localhost:{origin.server_port}"
+                with lab_socket(port, index) as plain:
+                    plain.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode())
+                    assert b" 200 " in read_headers(plain).splitlines()[0]
+                    context = ssl.create_default_context(cadata=anchor)
+                    context.set_alpn_protocols(["http/1.1"])
+                    with context.wrap_socket(plain, server_hostname="localhost") as tls:
+                        body = ('{"in":%d}' % index).encode()
+                        head = (f"POST /group HTTP/1.1\r\nHost: {authority}\r\n"
+                                f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+                                "Connection: close\r\n\r\n")
+                        tls.sendall(head.encode() + body)
+                        response = http.client.HTTPResponse(tls)
+                        response.begin()
+                        assert response.status == 200 and response.read() == body.replace(b'"in"', b'"out"')
+
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                list(pool.map(post, range(3)))
+            def read_rows(count):
+                result = set()
+                for _ in range(count):
+                    row = app.stdout.readline().strip()
+                    assert row.startswith("BODY "), row
+                    result.add(row)
+                return result
+            expected = ['BODY %s 200 {"in":%d} {"out":%d}' % (label, n, n)
+                        for n, label in enumerate(("ios", "android", "harmony"))]
+            assert read_rows(3) == set(expected)
+            print("PASS three concurrent HTTPS POST bodies and responses attributed correctly without a server key", flush=True)
+            fixture_reply(app, "UPDATED", "remove")
+            denied(0)
+            post(1)
+            assert read_rows(1) == {expected[1]}
+            fixture_reply(app, "UPDATED", "disable")
+            post(2, Path("ca.der").read_bytes())
+            print("PASS selective revocation, remaining client and TLS passthrough", flush=True)
+        finally:
+            if app.poll() is None:
+                app.terminate()
+
+
 def run():
     make_certificates()
     build_probe()
@@ -265,6 +378,7 @@ def run():
                 check(server, case)
                 print("PASS", case, flush=True)
             check_mobile(server)
+            check_lab(server)
         finally:
             server.shutdown()
 
